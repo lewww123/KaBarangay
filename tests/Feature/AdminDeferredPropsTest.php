@@ -111,7 +111,7 @@ class AdminDeferredPropsTest extends TestCase
         $admin = $this->createStaff($this->barangay, 'admin');
 
         $this->actingAs($admin)
-            ->get('/admin/reports?period=monthly&date=2026-10-27')
+            ->get('/admin/reports/legacy?period=monthly&date=2026-10-27')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->component('Admin/Reports')

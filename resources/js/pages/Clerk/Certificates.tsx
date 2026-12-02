@@ -2,13 +2,17 @@ import SicsicanCertificatePreview from '@/components/certificates/SicsicanCertif
 import { resolveCertificateOfficials } from '@/lib/certificateOfficials';
 import ResidentAutocomplete from '@/components/certificates/ResidentAutocomplete';
 import { Head, router, useForm } from '@inertiajs/react';
+import { StatusHistoryTimeline } from '@/components/StatusHistoryTimeline';
+import { FilterButton, FilterChips, FilterPopup, type FilterChip } from '@/components/FilterPopup';
 import ClerkLayout from '@/layouts/ClerkLayout';
 import PortalPageSkeleton from '@/components/PortalPageSkeleton';
 import withDeferredPage from '@/components/withDeferredPage';
 import BrandedCertificatePreview, {
     CaptainSignature,
+    hasConfirmedCertificatePayment,
     type CertificateBranding,
     type CertificateOfficial,
+    type CertificatePayment,
 } from '@/components/certificates/BrandedCertificatePreview';
 import {
     captureCertificateOutput,
@@ -50,6 +54,13 @@ interface RequestRow {
         resident_number: string | null;
     };
     status: string;
+    feeAssessmentState?: string | null;
+    fee_assessment_state?: string | null;
+    payment?: CertificatePayment | null;
+    canAssessFee?: boolean;
+    canRequestPayment?: boolean;
+    canConfirmPayment?: boolean;
+    canIssue?: boolean;
     submitted_at: string;
 }
 
@@ -79,6 +90,28 @@ interface CollectionDetails {
     verified_at: string | null;
 }
 
+interface StatusHistoryItem {
+    previous_status: string | null;
+    new_status: string;
+    action: string;
+    changed_at: string | null;
+    changed_at_iso?: string | null;
+    actor_name?: string | null;
+    actor_role?: string | null;
+    source?: string | null;
+    remarks?: string | null;
+    resident_message?: string | null;
+}
+
+interface RecordVerificationRow {
+    record_source?: string | null;
+    official_reference_number?: string | null;
+    resident_role?: string | null;
+    record_date?: string | null;
+    case_disposition?: string | null;
+    verification_status?: string | null;
+}
+
 interface RequestDetails {
     id: number;
     reference: string;
@@ -92,7 +125,18 @@ interface RequestDetails {
     };
     purpose: string;
     fee: string;
+    feeAssessmentState?: string | null;
+    feeAssessedAt?: string | null;
+    feeExemptionBasis?: string | null;
+    fee_assessment_state?: string | null;
+    fee_assessed_at?: string | null;
+    fee_exemption_basis?: string | null;
+    payment?: CertificatePayment | null;
     fee_assessment_allowed: boolean;
+    canAssessFee?: boolean;
+    canRequestPayment?: boolean;
+    canConfirmPayment?: boolean;
+    canIssue?: boolean;
     assessment_version: number;
     updated_at: string;
     business_name: string | null;
@@ -115,25 +159,102 @@ interface RequestDetails {
         issued_at: string;
     } | null;
     collection?: CollectionDetails | null;
+    payment_confirmed_at?: string | null;
+    status_history?: StatusHistoryItem[];
+    record_verification?: {
+        rows: RecordVerificationRow[];
+        status: string;
+        enforcement_enabled: boolean;
+        has_adverse?: boolean;
+        has_pending?: boolean;
+    } | null;
+    no_derogatory?: {
+        enabled: boolean;
+        auto_record_check: string;
+        lupon_record_check: boolean;
+        physical_blotter_check: boolean;
+        clerk_notes: string;
+        clearance_status: 'pending' | 'cleared' | 'not_cleared' | 'on_hold' | string;
+        checked_at?: string | null;
+        checked_by?: number | null;
+        has_adverse?: boolean;
+        has_pending?: boolean;
+        revalidation_required?: boolean;
+    } | null;
 }
+
+interface WorkflowFlags {
+    feeAssessmentState?: string | null;
+    feeAssessedAt?: string | null;
+    feeExemptionBasis?: string | null;
+    fee_assessment_allowed?: boolean;
+    canAssessFee?: boolean;
+    canRequestPayment?: boolean;
+    canConfirmPayment?: boolean;
+    canIssue?: boolean;
+}
+
+const withWorkflowFlags = (
+    current: RequestDetails,
+    flags: WorkflowFlags,
+): RequestDetails => ({
+    ...current,
+    feeAssessmentState: flags.feeAssessmentState ?? current.feeAssessmentState,
+    feeAssessedAt: flags.feeAssessedAt ?? current.feeAssessedAt,
+    feeExemptionBasis:
+        flags.feeExemptionBasis ?? current.feeExemptionBasis,
+    fee_assessment_allowed:
+        flags.fee_assessment_allowed ?? current.fee_assessment_allowed,
+    canAssessFee: flags.canAssessFee ?? current.canAssessFee,
+    canRequestPayment: flags.canRequestPayment ?? current.canRequestPayment,
+    canConfirmPayment: flags.canConfirmPayment ?? current.canConfirmPayment,
+    canIssue: flags.canIssue ?? current.canIssue,
+});
+
+const workflowFlagsFrom = (source: any): WorkflowFlags => ({
+    feeAssessmentState: source?.fee_assessment_state ?? source?.feeAssessmentState ?? null,
+    feeAssessedAt: source?.fee_assessed_at ?? source?.feeAssessedAt ?? null,
+    feeExemptionBasis: source?.fee_exemption_basis ?? source?.feeExemptionBasis ?? null,
+    fee_assessment_allowed: source?.fee_assessment_allowed,
+    canAssessFee: source?.canAssessFee ?? source?.can_assess_fee,
+    canRequestPayment: source?.canRequestPayment ?? source?.can_request_payment,
+    canConfirmPayment: source?.canConfirmPayment ?? source?.can_confirm_payment,
+    canIssue: source?.canIssue ?? source?.can_issue,
+});
+
+const toIso = (value?: string | null): string | undefined => {
+    if (!value) return undefined;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+};
 
 function requestErrorMessage(error: unknown, fallback: string): string {
     if (axios.isAxiosError(error)) {
-        const errors = error.response?.data?.errors;
+        const data = error.response?.data as Record<string, unknown> | undefined;
+        const errors = data?.errors;
 
         if (errors && typeof errors === 'object') {
-            const first = Object.values(errors)[0];
-
-            if (Array.isArray(first) && typeof first[0] === 'string') {
-                return first[0];
+            const flat = Object.values(errors as Record<string, unknown>)
+                .flatMap((v) => (Array.isArray(v) ? v : [v]))
+                .filter((v): v is string => typeof v === 'string' && v.trim() !== '');
+            if (flat.length > 0) {
+                return flat.join(' ');
             }
         }
 
-        const message = error.response?.data?.message;
-
+        const message = data?.message;
         if (typeof message === 'string' && message.trim() !== '') {
             return message;
         }
+
+        const status = error.response?.status;
+        if (typeof status === 'number') {
+            return `${fallback} (HTTP ${status})`;
+        }
+    }
+
+    if (error instanceof Error && error.message.trim() !== '') {
+        return error.message;
     }
 
     return fallback;
@@ -301,14 +422,62 @@ const EMPTY_ALL_FILTERS: AllRecordFilters = {
     per_page: 10,
 };
 
+const STATUS_OPTIONS = [
+    'Pending',
+    'Processing',
+    'For Payment',
+    'Ready for Claim',
+    'Released',
+    'Rejected',
+    'Cancelled',
+] as const;
+
 const STATUS_STYLES: Record<string, string> = {
     Pending: 'bg-amber-100 text-amber-800',
-    'Needs Action': 'bg-orange-100 text-orange-800',
     'For Payment': 'bg-blue-100 text-blue-800',
     Processing: 'bg-indigo-100 text-indigo-800',
     'Ready for Claim': 'bg-brand-soft text-brand-deep',
     Released: 'bg-brand-soft text-brand-deep',
     Rejected: 'bg-red-100 text-red-800',
+    Cancelled: 'bg-secondary text-ink-muted',
+};
+
+const STATUS_LABELS: Record<string, string> = {
+    Pending: 'Pending',
+    'For Payment': 'For Payment',
+    Processing: 'Processing',
+    'Ready for Claim': 'Ready for Claim',
+    Released: 'Released',
+    Rejected: 'Rejected',
+    Cancelled: 'Cancelled',
+};
+
+const statusLabel = (status: string): string => STATUS_LABELS[status] ?? status;
+
+const formatCertificatePaymentDate = (date?: string | null): string =>
+    date && date.trim() !== ''
+        ? date.split('-').reverse().join('-')
+        : '____________';
+
+const formatClerkFee = (
+    fee: string | number | null | undefined,
+    assessmentState?: string | null,
+): string => {
+    if (assessmentState === 'free') return 'Free of Charge';
+
+    if (
+        assessmentState === 'paid' &&
+        fee !== null &&
+        fee !== undefined &&
+        String(fee).trim() !== ''
+    ) {
+        return `₱${Number(fee).toLocaleString('en-PH', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+        })}`;
+    }
+
+    return 'To be assessed';
 };
 
 type CertificateTab = 'requests' | 'issued' | 'all';
@@ -588,7 +757,7 @@ function Dashboard({
     active_kagawads = [],
     requests = EMPTY_REQUESTS,
     issuances = EMPTY_ISSUANCES,
-    statuses = [],
+    statuses = [...STATUS_OPTIONS],
     certificateOptions = [],
     filters = EMPTY_FILTERS,
     issuedFilters = EMPTY_ISSUED_FILTERS,
@@ -653,46 +822,16 @@ function Dashboard({
     const lastQueried = useRef(filters.search.trim());
     const lastIssuedQueried = useRef(issuedFilters.search.trim());
     const lastAllQueried = useRef(allFilters.search.trim());
-    const popoverRef = useRef<HTMLDivElement | null>(null);
-    const popoverButtonRef = useRef<HTMLButtonElement | null>(null);
+    // FilterPopup handles outside click / Escape.
 
     useEffect(() => setListLoading(false), [requests, issuances, allRecords]);
+    const activeRequestRows = requests.data.filter(
+        (row) => row.status !== 'Cancelled',
+    );
 
-    // Close the filter popover on outside click or Escape.
-    useEffect(() => {
-        if (!popoverOpen) {
-            return;
-        }
+    // Shared FilterPopup handles its own dismiss behavior.
 
-        const onPointerDown = (event: MouseEvent) => {
-            const target = event.target as Node;
-            if (
-                popoverRef.current &&
-                !popoverRef.current.contains(target) &&
-                popoverButtonRef.current &&
-                !popoverButtonRef.current.contains(target)
-            ) {
-                setPopoverOpen(false);
-            }
-        };
-
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                setPopoverOpen(false);
-                popoverButtonRef.current?.focus();
-            }
-        };
-
-        document.addEventListener('mousedown', onPointerDown);
-        document.addEventListener('keydown', onKeyDown);
-
-        return () => {
-            document.removeEventListener('mousedown', onPointerDown);
-            document.removeEventListener('keydown', onKeyDown);
-        };
-    }, [popoverOpen]);
-
-    const reload = (params: Record<string, string | number>) => {
+    const currentQuery = (): Record<string, string | number> => {
         const query: Record<string, string | number> = {
             search: searchQuery,
             status: statusQuery,
@@ -700,6 +839,18 @@ function Dashboard({
             date_from: dateFromQuery,
             date_to: dateToQuery,
             per_page: filters.per_page,
+        };
+        Object.keys(query).forEach((key) => {
+            if (query[key] === '' || query[key] === null) {
+                delete query[key];
+            }
+        });
+        return query;
+    };
+
+    const reload = (params: Record<string, string | number>) => {
+        const query: Record<string, string | number> = {
+            ...currentQuery(),
             ...params,
         };
 
@@ -959,8 +1110,13 @@ function Dashboard({
     const [detailDraft, setDetailDraft] = useState<Record<string, string>>({});
     const [statusDraft, setStatusDraft] = useState('');
     const [adminNoteDraft, setAdminNoteDraft] = useState('');
+    const [noDerogatoryDraft, setNoDerogatoryDraft] = useState({ lupon_record_check:false, physical_blotter_check:false, clerk_notes:'', clearance_status:'pending' });
     const [savingDetails, setSavingDetails] = useState(false);
     const [savingStatus, setSavingStatus] = useState(false);
+    const [rejectPopupOpen, setRejectPopupOpen] = useState(false);
+    const [rejectReasonDraft, setRejectReasonDraft] = useState('');
+    const [rejecting, setRejecting] = useState(false);
+    const [recordVerificationExpanded, setRecordVerificationExpanded] = useState(false);
     const [requestActionError, setRequestActionError] = useState<string | null>(
         null,
     );
@@ -993,7 +1149,16 @@ function Dashboard({
     const [waivePaymentDraft, setWaivePaymentDraft] = useState(false);
     const [waiveReasonDraft, setWaiveReasonDraft] = useState('');
     const [feeAssessmentDraft, setFeeAssessmentDraft] = useState('');
+    const [feeAssessmentMode, setFeeAssessmentMode] = useState<
+        'paid' | 'free' | ''
+    >('');
+    const [feeAssessmentReasonDraft, setFeeAssessmentReasonDraft] =
+        useState('');
+    const [feeExemptionBasisDraft, setFeeExemptionBasisDraft] = useState('');
+    const [requestPaymentLoading, setRequestPaymentLoading] = useState(false);
     const [savingFeeAssessment, setSavingFeeAssessment] = useState(false);
+    const [previewPayment, setPreviewPayment] =
+        useState<CertificatePayment | null>(null);
 
     const normalizeFeeDraft = (fee: unknown): string => {
         if (typeof fee === 'number') {
@@ -1011,10 +1176,22 @@ function Dashboard({
     };
 
     const initializePaymentDraft = (details: RequestDetails) => {
-        setPaymentAmountDraft(details.collection?.amount ?? details.fee);
-        setPaymentOrDraft(details.collection?.or_number ?? '');
-        setWaivePaymentDraft(details.collection?.is_waived ?? false);
+        setPaymentAmountDraft(
+            hasConfirmedCertificatePayment(details.payment)
+                ? String(details.payment?.amount ?? '')
+                : details.fee,
+        );
+        setPaymentOrDraft(details.payment?.orNumber ?? '');
+        setWaivePaymentDraft(Boolean(details.payment?.waived));
         setWaiveReasonDraft(details.collection?.waive_reason ?? '');
+    };
+
+    const initializeFeeAssessment = (details: RequestDetails) => {
+        const state = details.feeAssessmentState;
+        setFeeAssessmentMode(state === 'free' ? 'free' : state === 'paid' ? 'paid' : '');
+        setFeeAssessmentDraft(normalizeFeeDraft(details.fee));
+        setFeeAssessmentReasonDraft('');
+        setFeeExemptionBasisDraft(details.feeExemptionBasis ?? '');
     };
 
     const openIssuanceDetails = async (id: number) => {
@@ -1142,7 +1319,8 @@ function Dashboard({
             setDetailDraft(response.data.detail_values);
             setStatusDraft(response.data.status);
             setAdminNoteDraft(response.data.admin_note ?? '');
-            setFeeAssessmentDraft(normalizeFeeDraft(response.data.fee));
+            if (response.data.no_derogatory) setNoDerogatoryDraft({lupon_record_check:!!response.data.no_derogatory.lupon_record_check,physical_blotter_check:!!response.data.no_derogatory.physical_blotter_check,clerk_notes:response.data.no_derogatory.clerk_notes ?? '',clearance_status:(response.data.no_derogatory.clearance_status as any) ?? 'pending'});
+            initializeFeeAssessment(response.data);
             initializePaymentDraft(response.data);
         } catch {
             setRequestDetailsError('Unable to load request details right now.');
@@ -1164,9 +1342,17 @@ function Dashboard({
         setWaivePaymentDraft(false);
         setWaiveReasonDraft('');
         setFeeAssessmentDraft('');
+        setFeeAssessmentMode('');
+        setFeeAssessmentReasonDraft('');
+        setFeeExemptionBasisDraft('');
+        setRequestPaymentLoading(false);
         setSavingFeeAssessment(false);
         setRequestActionError(null);
         setRequestActionSuccess(null);
+        setRejectPopupOpen(false);
+        setRejectReasonDraft('');
+        setRejecting(false);
+        setRecordVerificationExpanded(false);
     };
 
     const saveRequestDetails = async () => {
@@ -1219,16 +1405,26 @@ function Dashboard({
         }
     };
 
-    const saveFeeAssessment = async () => {
-        if (!requestDetails || savingFeeAssessment) return;
+    const saveFeeAssessment = async (): Promise<RequestDetails | null> => {
+        if (!requestDetails || savingFeeAssessment) return null;
 
-        const fee = feeAssessmentDraft.trim();
+        if (feeAssessmentMode !== 'paid' && feeAssessmentMode !== 'free') {
+            setRequestActionError('Select With Payment or Free of Charge before saving the assessment.');
+            return null;
+        }
 
-        if (!/^\d+$/.test(fee)) {
-            setRequestActionError(
-                'Enter a whole-number fee of zero or more.',
-            );
-            return;
+        const draft = feeAssessmentDraft.trim();
+        const fee = feeAssessmentMode === 'free' ? '0' : draft;
+
+        if (feeAssessmentMode === 'paid') {
+            if (!/^\d+$/.test(fee)) {
+                setRequestActionError('Enter a whole-number amount greater than zero.');
+                return null;
+            }
+            if (parseInt(fee, 10) <= 0) {
+                setRequestActionError('Enter a valid positive amount for With Payment.');
+                return null;
+            }
         }
 
         setSavingFeeAssessment(true);
@@ -1239,38 +1435,43 @@ function Dashboard({
             const response = await axios.patch<{
                 message: string;
                 fee: string;
+                feeAssessmentState: string;
+                feeAssessedAt: string | null;
+                feeExemptionBasis: string | null;
                 updated_at: string;
-                fee_assessment_allowed: boolean;
                 assessment_version: number;
-            }>(
+            } & WorkflowFlags>(
                 `/clerk/certificates/requests/${requestDetails.id}/assess-fee`,
                 {
                     fee,
+                    fee_exemption_basis:
+                        feeAssessmentMode === 'free'
+                            ? feeExemptionBasisDraft.trim() || null
+                            : null,
+                    reason: feeAssessmentReasonDraft.trim() || null,
                     expected_fee: requestDetails.fee,
                     updated_at: requestDetails.updated_at,
                     assessment_version: requestDetails.assessment_version,
                 },
             );
 
-            setRequestDetails((current) => {
-                if (!current) return current;
-
-                const next = {
-                    ...current,
+            const next = withWorkflowFlags(
+                {
+                    ...requestDetails,
                     fee: response.data.fee,
                     updated_at: response.data.updated_at,
-                    fee_assessment_allowed:
-                        response.data.fee_assessment_allowed,
                     assessment_version: response.data.assessment_version,
-                };
+                },
+                response.data,
+            );
 
-                initializePaymentDraft(next);
-
-                return next;
-            });
+            setRequestDetails(next);
+            initializePaymentDraft(next);
             setFeeAssessmentDraft(normalizeFeeDraft(response.data.fee));
+            setFeeAssessmentReasonDraft('');
             setRequestActionSuccess(response.data.message);
-            router.reload({ only: ['requests'] });
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
+            return next;
         } catch (error) {
             setRequestActionError(
                 requestErrorMessage(
@@ -1278,8 +1479,80 @@ function Dashboard({
                     'Unable to assess the certificate fee right now.',
                 ),
             );
+            return null;
         } finally {
             setSavingFeeAssessment(false);
+        }
+    };
+
+    const handleRequestPayment = async () => {
+        if (!requestDetails || requestPaymentLoading) return;
+
+        setRequestPaymentLoading(true);
+        setRequestActionError(null);
+        setRequestActionSuccess(null);
+
+        try {
+            const response = await axios.post<{
+                message: string;
+                status: string;
+                updated_at: string;
+                allowed_statuses: string[];
+                assessment_version: number;
+            } & WorkflowFlags>(
+                `/clerk/certificates/requests/${requestDetails.id}/request-payment`,
+                {},
+            );
+
+            setRequestDetails((current) =>
+                current
+                    ? withWorkflowFlags(
+                          {
+                              ...current,
+                              status: response.data.status,
+                              updated_at: response.data.updated_at,
+                              allowed_statuses: response.data.allowed_statuses,
+                              assessment_version:
+                                  response.data.assessment_version,
+                          },
+                          response.data,
+                      )
+                    : current,
+            );
+            setStatusDraft(response.data.status);
+            setRequestActionSuccess(response.data.message);
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
+        } catch (error) {
+            setRequestActionError(
+                requestErrorMessage(error, 'Unable to request payment.'),
+            );
+        } finally {
+            setRequestPaymentLoading(false);
+        }
+    };
+
+    const handleReopenDraft = async () => {
+        if (!requestDetails) return;
+        setRequestActionError(null);
+        setRequestActionSuccess(null);
+        setActionLoading(true);
+        try {
+            const response = await axios.patch(`/clerk/certificates/requests/${requestDetails.id}/status`, {
+                status: 'Processing',
+                admin_note: 'Reopened unpaid draft for correction.',
+            });
+            const updated = withWorkflowFlags(
+                { ...requestDetails, status: response.data.status ?? 'Processing' },
+                workflowFlagsFrom(response.data),
+            );
+            setRequestDetails(updated);
+            setRequestActionSuccess('Unpaid draft reopened for editing.');
+            router.reload({ only: ['requests', 'requestsMeta', 'summary', 'flash'] });
+            handleInitiateIssuance(updated);
+        } catch (error: unknown) {
+            setRequestActionError(requestErrorMessage(error, 'Unable to reopen draft.'));
+        } finally {
+            setActionLoading(false);
         }
     };
 
@@ -1295,33 +1568,35 @@ function Dashboard({
                 message: string;
                 status: string;
                 updated_at: string;
-                fee_assessment_allowed: boolean;
                 assessment_version: number;
                 allowed_statuses: string[];
                 admin_note: string | null;
-            }>(`/clerk/certificates/requests/${requestDetails.id}/status`, {
+                payment: CertificatePayment | null;
+            } & WorkflowFlags>(`/clerk/certificates/requests/${requestDetails.id}/status`, {
                 status: statusDraft,
                 admin_note: adminNoteDraft.trim() || null,
             });
 
             setRequestDetails((current) =>
                 current
-                    ? {
-                          ...current,
-                    status: response.data.status,
-                    updated_at: response.data.updated_at,
-                    fee_assessment_allowed:
-                        response.data.fee_assessment_allowed,
-                    assessment_version: response.data.assessment_version,
-                    allowed_statuses: response.data.allowed_statuses,
-
-                      }
+                    ? withWorkflowFlags(
+                          {
+                              ...current,
+                              status: response.data.status,
+                              updated_at: response.data.updated_at,
+                              assessment_version:
+                                  response.data.assessment_version,
+                              allowed_statuses: response.data.allowed_statuses,
+                              payment: response.data.payment,
+                          },
+                          response.data,
+                      )
                     : current,
             );
             setStatusDraft(response.data.status);
             setAdminNoteDraft(response.data.admin_note ?? '');
             setRequestActionSuccess(response.data.message);
-            router.reload({ only: ['requests'] });
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
         } catch (error) {
             setRequestActionError(
                 requestErrorMessage(
@@ -1334,6 +1609,62 @@ function Dashboard({
         }
     };
 
+    const handleRejectRequest = async () => {
+        if (!requestDetails || rejecting) return;
+        const reason = rejectReasonDraft.trim();
+        if (!reason) {
+            setRequestActionError('Rejection reason is required.');
+            return;
+        }
+
+        setRejecting(true);
+        setRequestActionError(null);
+        setRequestActionSuccess(null);
+
+        try {
+            const response = await axios.patch<{
+                message: string;
+                status: string;
+                updated_at: string;
+                assessment_version: number;
+                allowed_statuses: string[];
+                admin_note: string | null;
+                payment: CertificatePayment | null;
+            } & WorkflowFlags>(`/clerk/certificates/requests/${requestDetails.id}/status`, {
+                status: 'Rejected',
+                admin_note: reason,
+            });
+
+            setRequestDetails((current) =>
+                current
+                    ? withWorkflowFlags(
+                          {
+                              ...current,
+                              status: response.data.status,
+                              updated_at: response.data.updated_at,
+                              assessment_version: response.data.assessment_version,
+                              allowed_statuses: response.data.allowed_statuses,
+                              payment: response.data.payment,
+                          },
+                          response.data,
+                      )
+                    : current,
+            );
+            setStatusDraft(response.data.status);
+            setAdminNoteDraft(response.data.admin_note ?? '');
+            setRejectPopupOpen(false);
+            setRejectReasonDraft('');
+            setRequestActionSuccess(response.data.message || 'Request rejected successfully.');
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
+        } catch (error) {
+            setRequestActionError(
+                requestErrorMessage(error, 'Unable to reject the request right now.'),
+            );
+        } finally {
+            setRejecting(false);
+        }
+    };
+
     const requestDetailsWereRevised =
         requestDetails !== null &&
         JSON.stringify(requestDetails.original_details) !==
@@ -1341,6 +1672,25 @@ function Dashboard({
 
     const defaultCertificateType =
         certificateTypes.find((type) => type.available)?.value ?? '';
+
+    const resolveCertificateOption = (type: string) => {
+        const wanted = String(type || '').trim();
+        if (wanted === '') return undefined;
+        const normalize = (value: string) =>
+            value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const wantedNorm = normalize(wanted);
+        const exact = certificateOptions.find((c) => c.name === wanted);
+        if (exact) return exact;
+        const norm = certificateOptions.find((c) => normalize(c.name) === wantedNorm);
+        if (norm) return norm;
+        const aliases: Record<string, string[]> = {
+            'Indigency': ['Certificate of Indigency', 'Indigency'],
+            'Residency': ['Certificate of Residency', 'Residency'],
+            'Sari-sari Store': ['Sari-Sari Store', 'Sari sari Store'],
+        };
+        const candidates = [wanted, ...(aliases[wanted] ?? [])].map(normalize);
+        return certificateOptions.find((c) => candidates.includes(normalize(c.name)));
+    };
 
     const { data, setData, processing, reset } = useForm({
         certificate_request_id: '',
@@ -1388,6 +1738,10 @@ function Dashboard({
     // never carried over from another certificate type, and so that any edit
     // to the reviewed details invalidates the confirmation.
     const [detailsConfirmed, setDetailsConfirmed] = useState(false);
+    const [paymentIntent, setPaymentIntent] = useState<'paid' | 'free'>('paid');
+    const [confirmingActualPayment, setConfirmingActualPayment] = useState(false);
+    const [waiveReason, setWaiveReason] = useState('');
+    const [saveForPaymentLoading, setSaveForPaymentLoading] = useState(false);
     const [profileLoading, setProfileLoading] = useState(false);
     const [profileError, setProfileError] = useState<string | null>(null);
     const [documentPreviewReady, setDocumentPreviewReady] = useState(false);
@@ -1522,8 +1876,9 @@ function Dashboard({
         }
     };
 
-    const handleStartProcessing = async () => {
-        if (!requestDetails || actionLoading) return;
+    const handleStartProcessing = async (details?: RequestDetails | null) => {
+        const currentDetails = details ?? requestDetails;
+        if (!currentDetails || actionLoading) return;
         setActionLoading(true);
         setRequestActionError(null);
         setRequestActionSuccess(null);
@@ -1533,32 +1888,34 @@ function Dashboard({
                 message: string;
                 status: string;
                 updated_at: string;
-                fee_assessment_allowed: boolean;
                 assessment_version: number;
                 allowed_statuses: string[];
                 admin_note: string | null;
-            }>(`/clerk/certificates/requests/${requestDetails.id}/status`, {
+                payment: CertificatePayment | null;
+            } & WorkflowFlags>(`/clerk/certificates/requests/${currentDetails.id}/status`, {
                 status: 'Processing',
                 admin_note: adminNoteDraft.trim() || null,
             });
 
             setRequestDetails((current) =>
                 current
-                    ? {
-                          ...current,
-                    status: response.data.status,
-                    updated_at: response.data.updated_at,
-                    fee_assessment_allowed:
-                        response.data.fee_assessment_allowed,
-                    assessment_version: response.data.assessment_version,
-                    allowed_statuses: response.data.allowed_statuses,
-
-                      }
+                    ? withWorkflowFlags(
+                          {
+                              ...current,
+                              status: response.data.status,
+                              updated_at: response.data.updated_at,
+                              assessment_version:
+                                  response.data.assessment_version,
+                              allowed_statuses: response.data.allowed_statuses,
+                              payment: response.data.payment,
+                          },
+                          response.data,
+                      )
                     : current,
             );
             setStatusDraft(response.data.status);
             setRequestActionSuccess('Request is now in processing.');
-            router.reload({ only: ['requests'] });
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
         } catch (error) {
             setRequestActionError(
                 requestErrorMessage(error, 'Unable to start processing.'),
@@ -1569,7 +1926,13 @@ function Dashboard({
     };
 
     const handleInitiateIssuance = (req: RequestDetails) => {
+        if (req.issuance) return;
+        if (!req.canIssue && !['Pending', 'Processing', 'For Payment'].includes(req.status)) return;
+
         const certType = req.certificate_type || defaultCertificateType;
+        const confirmedPayment = hasConfirmedCertificatePayment(req.payment);
+
+        setPreviewPayment(confirmedPayment ? req.payment ?? null : null);
 
         setData((current) => ({
             ...current,
@@ -1583,9 +1946,11 @@ function Dashboard({
             business_name: req.business_name || current.business_name,
             business_address: req.business_address || current.business_address,
             business_type: req.detail_values?.business_type || '',
-            or_number: '',
-            receipt_date: '',
-            amount_paid: '',
+            or_number: confirmedPayment ? req.payment?.orNumber ?? '' : '',
+            receipt_date: confirmedPayment ? req.payment?.date ?? '' : '',
+            amount_paid: confirmedPayment
+                ? String(req.payment?.amount ?? '')
+                : '',
             franchise_no:
                 req.detail_values?.franchise_no || current.franchise_no,
             school_institution:
@@ -1631,6 +1996,13 @@ function Dashboard({
                 current.years_of_residency,
         }));
 
+        const isFreeRequest =
+            req.feeAssessmentState === 'free' ||
+            (Number(req.fee || 0) <= 0 && req.feeAssessmentState !== 'paid');
+        setPaymentIntent(isFreeRequest ? 'free' : 'paid');
+        setConfirmingActualPayment(false);
+        setWaiveReason('');
+
         if (req.resident.id) {
             void applyResidentProfile(String(req.resident.id));
         }
@@ -1639,6 +2011,19 @@ function Dashboard({
         setFormStep(1);
         setModalMode('qr');
         setIsModalOpen(true);
+    };
+
+    const saveNoDerogatoryReview = async () => {
+        if (!requestDetails) return;
+        setRequestActionError(null); setRequestActionSuccess(null);
+        try {
+            const res = await (window as any).axios.patch(`/clerk/certificates/requests/${requestDetails.id}/no-derogatory-review`, noDerogatoryDraft);
+            setRequestActionSuccess(res.data?.message ?? 'No derogatory checklist saved.');
+            setRequestDetails((prev)=> prev ? ({...prev, no_derogatory: {...(prev.no_derogatory as any), ...noDerogatoryDraft}}) : prev);
+        } catch (e:any) {
+            const msg = e?.response?.data?.message ?? e?.response?.data?.errors?.status?.[0] ?? 'Unable to save no derogatory checklist.';
+            setRequestActionError(msg);
+        }
     };
 
     const handleConfirmPayment = async () => {
@@ -1652,12 +2037,12 @@ function Dashboard({
                 message: string;
                 status: string;
                 updated_at: string;
-                fee_assessment_allowed: boolean;
                 assessment_version: number;
                 allowed_statuses: string[];
                 admin_note: string | null;
                 collection: CollectionDetails;
-            }>(
+                payment: CertificatePayment | null;
+            } & WorkflowFlags>(
                 `/clerk/certificates/requests/${requestDetails.id}/confirm-payment`,
                 {
                     confirm_payment: true,
@@ -1676,28 +2061,46 @@ function Dashboard({
             setRequestDetails((current) => {
                 if (!current) return current;
 
-                const next = {
-                    ...current,
-                    status: response.data.status,
-                    updated_at: response.data.updated_at,
-                    fee_assessment_allowed:
-                        response.data.fee_assessment_allowed,
-                    assessment_version: response.data.assessment_version,
-                    allowed_statuses: response.data.allowed_statuses,
-                    admin_note: response.data.admin_note,
-                    collection: response.data.collection,
-                };
+                const next = withWorkflowFlags(
+                    {
+                        ...current,
+                        status: response.data.status,
+                        updated_at: response.data.updated_at,
+                        assessment_version: response.data.assessment_version,
+                        allowed_statuses: response.data.allowed_statuses,
+                        admin_note: response.data.admin_note,
+                        collection: response.data.collection,
+                        payment: response.data.payment,
+                    },
+                    response.data,
+                );
                 initializePaymentDraft(next);
 
                 return next;
             });
             setStatusDraft(response.data.status);
             setRequestActionSuccess(response.data.message);
-            router.reload({ only: ['requests'] });
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
         } catch (error) {
-            setRequestActionError(
-                requestErrorMessage(error, 'Unable to confirm payment.'),
+            const axiosError = axios.isAxiosError(error) ? error : null;
+            const message = String(
+                (axiosError?.response?.data as { message?: string } | undefined)
+                    ?.message ?? '',
             );
+            if (axiosError?.response?.status === 422 && /already confirmed/i.test(message)) {
+                try {
+                    const refreshed = await axios.get(`/clerk/certificates/requests/${requestDetails.id}`);
+                    setRequestDetails(refreshed.data);
+                    setStatusDraft(refreshed.data.status);
+                    setRequestActionSuccess('Payment is already confirmed. Certificate is being processed.');
+                } catch {
+                    setRequestActionError(message || 'Payment is already confirmed for this certificate request.');
+                }
+            } else {
+                setRequestActionError(
+                    requestErrorMessage(error, 'Unable to confirm payment.'),
+                );
+            }
         } finally {
             setActionLoading(false);
         }
@@ -1732,7 +2135,7 @@ function Dashboard({
             setStatusDraft(response.data.status);
             setShowReleaseConfirm(false);
             setRequestActionSuccess(response.data.message);
-            router.reload({ only: ['requests'] });
+            router.visit(window.location.href, { only: ['requests'], preserveState: true, preserveScroll: true, replace: true });
         } catch (error) {
             setRequestActionError(
                 requestErrorMessage(error, 'Unable to release certificate.'),
@@ -1755,9 +2158,15 @@ function Dashboard({
             business_name: '',
             business_address: '',
             business_type: '',
-            or_number: '',
-            receipt_date: '',
-            amount_paid: '',
+            or_number: hasConfirmedCertificatePayment(previewPayment)
+                ? previewPayment?.orNumber ?? ''
+                : '',
+            receipt_date: hasConfirmedCertificatePayment(previewPayment)
+                ? previewPayment?.date ?? ''
+                : '',
+            amount_paid: hasConfirmedCertificatePayment(previewPayment)
+                ? String(previewPayment?.amount ?? '')
+                : '',
             school_institution: '',
             father_name: '',
             father_occupation: '',
@@ -1963,8 +2372,64 @@ function Dashboard({
         );
     };
 
+    const handleSaveForPayment = async () => {
+        if (paymentIntent !== 'paid') {
+            setGenerationError('Free/waived certificates do not require Save for Payment.');
+            return;
+        }
+        setSaveForPaymentLoading(true);
+        setGenerationError(null);
+        try {
+            const assessedFee = Number(data.fee || 0);
+            if (assessedFee <= 0) throw new Error('Assessed fee must be greater than zero for paid certificates.');
+            let requestId = data.certificate_request_id;
+            if (!requestId) {
+                const cert = resolveCertificateOption(data.certificate_type);
+                if (!cert) throw new Error('Select a valid certificate type. Please reselect the certificate type and try again.');
+                if (!data.resident_id) throw new Error('Select a resident before saving for payment. For Manual Entry, search and select the resident record first.');
+                const created = await axios.post('/clerk/certificates/requests', {
+                    resident_id: Number(data.resident_id),
+                    certificate_id: cert.id,
+                    purpose: data.purpose || 'Walk-in request',
+                    fee: assessedFee,
+                    payment_intent: 'paid',
+                });
+                requestId = String(created.data.id);
+                setData('certificate_request_id', requestId);
+            } else {
+                let details: any = requestDetails;
+                if (!details || String(details.id) !== String(requestId)) {
+                    const res = await axios.get(`/clerk/certificates/requests/${requestId}`);
+                    details = res.data;
+                }
+                const canAssess = details?.canAssessFee ?? details?.can_assess_fee ?? details?.fee_assessment_allowed;
+                const currentFee = Number(details?.fee ?? 0);
+                if (canAssess && Math.abs(currentFee - assessedFee) > 0.001) {
+                    await axios.patch(`/clerk/certificates/requests/${requestId}/assess-fee`, {
+                        fee: assessedFee,
+                        expected_fee: String(details?.fee ?? '0'),
+                        updated_at: details?.updated_at ?? toIso(details?.updated_at) ?? undefined,
+                        assessment_version: details?.assessment_version ?? 0,
+                    });
+                    const refreshed = await axios.get(`/clerk/certificates/requests/${requestId}`);
+                    details = refreshed.data;
+                }
+                if (details?.status !== 'For Payment') {
+                    await axios.post(`/clerk/certificates/requests/${requestId}/request-payment`);
+                }
+            }
+            setGenerationError(null);
+            alert('Certificate saved for payment.');
+            router.reload({ only: ['requests', 'requestsMeta', 'summary', 'flash'] });
+        } catch (error: unknown) {
+            setGenerationError(requestErrorMessage(error, 'Unable to save for payment.'));
+        } finally {
+            setSaveForPaymentLoading(false);
+        }
+    };
+
     const handleFinalSubmit = async (
-        action: 'download' | 'print' = 'download',
+        action: 'download' | 'print' | 'confirm_and_issue' = 'download',
     ) => {
         if (
             generationInFlightRef.current ||
@@ -1981,7 +2446,7 @@ function Dashboard({
             document
                 .querySelector('meta[name="csrf-token"]')
                 ?.getAttribute('content') || '';
-        const payload = new URLSearchParams();
+        const payload = new FormData();
         Object.entries(data).forEach(([key, value]) =>
             payload.set(key, String(value ?? '')),
         );
@@ -1991,6 +2456,12 @@ function Dashboard({
                 ? '1'
                 : '',
         );
+        payload.set('is_waived', paymentIntent === 'free' ? '1' : '0');
+        payload.set('waive_reason', paymentIntent === 'free' ? waiveReason : '');
+        if (paymentIntent === 'free') {
+            payload.set('amount_paid', '0');
+            payload.set('or_number', '');
+        }
 
         let issuanceAttempted = false;
         try {
@@ -1999,6 +2470,112 @@ function Dashboard({
                 setGenerationError('Wait for the control number to load.');
                 return;
             }
+            const isPaidIntent = paymentIntent === 'paid' && Number(data.fee || 0) > 0;
+            const alreadyIssued = Boolean(requestDetails?.issuance);
+            if (alreadyIssued && (action === 'print' || action === 'download')) {
+                if (!sheet) throw new Error('The certificate preview is not available.');
+                const output = await captureCertificateOutput(sheet, `Certificate ${data.control_no}`);
+                if (action === 'print') {
+                    await printCertificateImage(output.image, `Certificate ${data.control_no}`);
+                } else {
+                    const objectUrl = URL.createObjectURL(output.pdf);
+                    const link = document.createElement('a');
+                    link.href = objectUrl;
+                    link.download = `Certificate_${data.control_no}.pdf`;
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+                }
+                return;
+            }
+            if (isPaidIntent && !alreadyIssued && (String(data.or_number || '').trim() === '' || Number(data.amount_paid || 0) <= 0)) {
+                setGenerationError('OR Number and actual amount paid are required for paid certificate issuance.');
+                return;
+            }
+            if (action === 'confirm_and_issue' && isPaidIntent) {
+                let requestId = data.certificate_request_id;
+                if (!requestId) {
+                    const cert = resolveCertificateOption(data.certificate_type);
+                    if (!cert) throw new Error('Select a valid certificate type. Please reselect the certificate type and try again.');
+                    if (!data.resident_id) throw new Error('Select a resident before issuing.');
+                    const created = await axios.post('/clerk/certificates/requests', {
+                        resident_id: Number(data.resident_id),
+                        certificate_id: cert.id,
+                        purpose: data.purpose || 'Walk-in request',
+                        fee: Number(data.fee || 0),
+                        payment_intent: 'paid',
+                    });
+                    requestId = String(created.data.id);
+                    setData('certificate_request_id', requestId);
+                    payload.set('certificate_request_id', requestId);
+                }
+
+                let details: any = requestDetails;
+                if (!details || String(details.id) !== String(requestId)) {
+                    const res = await axios.get(`/clerk/certificates/requests/${requestId}`);
+                    details = res.data;
+                }
+
+                const alreadyConfirmed = Boolean(details?.collection) || Boolean(details?.payment_confirmed_at) || ['Processing', 'Ready for Claim', 'Released'].includes(String(details?.status ?? ''));
+                if (!alreadyConfirmed) {
+                    const assessedFee = Number(data.fee || 0);
+                    if (assessedFee <= 0) throw new Error('Assessed fee must be greater than zero for paid certificates.');
+                    const canAssess = details?.canAssessFee ?? details?.can_assess_fee ?? details?.fee_assessment_allowed;
+                    const currentFee = Number(details?.fee ?? 0);
+                    if (canAssess && Math.abs(currentFee - assessedFee) > 0.001) {
+                        await axios.patch(`/clerk/certificates/requests/${requestId}/assess-fee`, {
+                            fee: assessedFee,
+                            expected_fee: String(details?.fee ?? '0'),
+                            updated_at: details?.updated_at ?? toIso(details?.updated_at) ?? undefined,
+                            assessment_version: details?.assessment_version ?? 0,
+                        });
+                        const refreshed = await axios.get(`/clerk/certificates/requests/${requestId}`);
+                        details = refreshed.data;
+                    }
+                    if (details?.status !== 'For Payment') {
+                        try {
+                            await axios.post(`/clerk/certificates/requests/${requestId}/request-payment`);
+                        } catch (requestPaymentError: unknown) {
+                            const refreshed = await axios.get(`/clerk/certificates/requests/${requestId}`).catch(() => null);
+                            details = refreshed?.data ?? details;
+                            if (details?.status !== 'For Payment') throw requestPaymentError;
+                        }
+                        const refreshed = await axios.get(`/clerk/certificates/requests/${requestId}`);
+                        details = refreshed.data;
+                    }
+
+                    try {
+                        await axios.post(`/clerk/certificates/requests/${requestId}/confirm-payment`, {
+                            confirm_payment: true,
+                            admin_note: 'Payment confirmed and certificate issued in the same session.',
+                            amount: data.amount_paid,
+                            or_number: data.or_number,
+                            is_waived: false,
+                            waive_reason: null,
+                        });
+                    } catch (confirmError: unknown) {
+                        const refreshed = await axios.get(`/clerk/certificates/requests/${requestId}`).catch(() => null);
+                        const latest = refreshed?.data;
+                        const confirmedNow = Boolean(latest?.collection) || Boolean(latest?.payment_confirmed_at) || ['Processing', 'Ready for Claim', 'Released'].includes(String(latest?.status ?? ''));
+                        if (!confirmedNow) throw confirmError;
+                        details = latest;
+                    }
+                }
+
+                const latestDetails = await axios.get(`/clerk/certificates/requests/${requestId}`).then((r) => r.data).catch(() => details);
+                setRequestDetails(latestDetails);
+                setPreviewPayment({
+                    orNumber: String(data.or_number || latestDetails?.collection?.or_number || ''),
+                    amount: String(data.amount_paid || latestDetails?.collection?.amount || ''),
+                    date: data.receipt_date || latestDetails?.collection?.collection_date || new Date().toISOString().slice(0, 10),
+                    waived: false,
+                });
+                await new Promise((resolve) => setTimeout(resolve, 200));
+            } else if (paymentIntent === 'free' || Number(data.fee || 0) <= 0) {
+                setPreviewPayment({ waived: true, date: data.receipt_date || new Date().toISOString().slice(0, 10) });
+                await new Promise((resolve) => setTimeout(resolve, 150));
+            }
             if (!sheet)
                 throw new Error('The certificate preview is not available.');
             const output = await captureCertificateOutput(
@@ -2006,32 +2583,16 @@ function Dashboard({
                 `Certificate ${data.control_no}`,
             );
             payload.set('output_format', 'pdf');
-            const pdfData = await new Promise<string>((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () =>
-                    typeof reader.result === 'string'
-                        ? resolve(reader.result.split(',')[1])
-                        : reject(
-                              new Error(
-                                  'The certificate PDF could not be read.',
-                              ),
-                          );
-                reader.onerror = () =>
-                    reject(new Error('The certificate PDF could not be read.'));
-                reader.readAsDataURL(output.pdf);
-            });
-            payload.set('rendered_pdf', pdfData);
+            payload.append('rendered_pdf', output.pdf, `certificate-${data.control_no}.pdf`);
             issuanceAttempted = true;
             const response = await fetch('/clerk/generate-certificate', {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: {
                     Accept: 'application/json',
-                    'Content-Type':
-                        'application/x-www-form-urlencoded;charset=UTF-8',
                     'X-CSRF-TOKEN': token,
                 },
-                body: payload.toString(),
+                body: payload,
             });
 
             if (response.status === 422) {
@@ -2124,29 +2685,42 @@ function Dashboard({
             }
 
             refreshIssuedCertificates();
-            setIsModalOpen(false);
-            setFormStep(1);
-            setResidentSource('none');
-            setLastScannedToken(null);
-            setDetailsConfirmed(false);
-            setProfileError(null);
-            reset();
-            setData('control_no', '');
-        } catch {
+            const issuedRequestId = data.certificate_request_id;
+            if (issuedRequestId) {
+                try {
+                    const refreshed = await axios.get(`/clerk/certificates/requests/${issuedRequestId}`);
+                    setRequestDetails(refreshed.data);
+                    if (refreshed.data?.payment) {
+                        setPreviewPayment(refreshed.data.payment);
+                    }
+                } catch {
+                    // Issuance succeeded; keep the modal usable even if refresh fails.
+                }
+            }
+            setGenerationError(null);
+            setGenerationOutcomeUnknown(false);
+            generationOutcomeUnknownRef.current = false;
+            // Keep modal open after successful issuance so Clerk can print/download/release.
+        } catch (error: unknown) {
+            console.error('Certificate generation failed', error);
             if (!issuanceAttempted) {
-                setGenerationError(
+                const message = requestErrorMessage(
+                    error,
                     'The preview could not be prepared for printing. Check that all images loaded and try again.',
                 );
+                setGenerationError(message);
                 return;
             }
-            // A connection can fail after the server commits issuance. Block
-            // another submit in this page session to avoid issuing a duplicate.
-            generationOutcomeUnknownRef.current = true;
-            setGenerationOutcomeUnknown(true);
+            // A connection can fail after the server commits issuance. Allow a careful
+            // retry: backend issuance is idempotent and will reject true duplicates.
+            generationOutcomeUnknownRef.current = false;
+            setGenerationOutcomeUnknown(false);
             setGenerationError(
-                'The certificate may have been issued, but its download or print could not be confirmed. Check Issued / Completed before attempting another issuance.',
+                'The certificate may have been issued, or the download could not be confirmed. Check the request status before retrying. If payment is already confirmed and no issuance exists, you can safely retry issuance.',
             );
             refreshIssuedCertificates();
+            const retryId = Number(data.certificate_request_id || requestDetails?.id || 0);
+            if (retryId > 0) void openRequestDetails(retryId).catch(() => undefined);
         } finally {
             generationInFlightRef.current = false;
             setGenerationLoading(false);
@@ -2197,13 +2771,28 @@ function Dashboard({
         residencyYears >= RESIDENCY_YEARS_MIN &&
         residencyYears <= RESIDENCY_YEARS_MAX;
 
-    const canIssueCertificate = isDelayedPsa
-        ? delayedPsaDetailsComplete && detailsConfirmed
-        : isMarriage
-          ? marriageDetailsComplete
-          : isResidency
-            ? residencyDetailsComplete
-            : true;
+    const feeValue = Number(data.fee || 0);
+    const paymentReady =
+        feeValue <= 0 ||
+        (String(data.or_number || '').trim() !== '' && Number(data.amount_paid || 0) > 0);
+    const canIssueCertificate =
+        (isDelayedPsa
+            ? delayedPsaDetailsComplete && detailsConfirmed
+            : isMarriage
+              ? marriageDetailsComplete
+              : isResidency
+                ? residencyDetailsComplete
+                : true) && paymentReady;
+    const previewPaymentConfirmed = hasConfirmedCertificatePayment(previewPayment);
+    const previewPaymentDate = previewPaymentConfirmed
+        ? formatCertificatePaymentDate(previewPayment?.date)
+        : formatCertificatePaymentDate(new Date().toISOString().slice(0, 10));
+    const previewPaymentAmount = previewPaymentConfirmed
+        ? Number(previewPayment?.amount).toLocaleString('en-PH', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+          })
+        : '';
 
     const renderStoreFields = () => (
         <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg border bg-blue-50 p-4 sm:grid-cols-2">
@@ -2225,19 +2814,19 @@ function Dashboard({
                     type="text"
                     value={data.or_number}
                     onChange={(e) => setData('or_number', e.target.value)}
+                    readOnly={previewPaymentConfirmed}
                     maxLength={100}
-                    className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm"
+                    className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary"
                 />
             </label>
-            <label className="text-xs font-semibold">
-                Receipt Date (optional)
-                <input
-                    type="date"
-                    value={data.receipt_date}
-                    onChange={(e) => setData('receipt_date', e.target.value)}
-                    className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm"
-                />
-            </label>
+            <div className="text-xs font-semibold">
+                Receipt Date
+                <p className="text-ink mt-1 rounded-lg border bg-white px-3 py-2 text-sm">
+                    {previewPaymentConfirmed
+                        ? formatCertificatePaymentDate(previewPayment?.date)
+                        : 'Recorded automatically on confirmation'}
+                </p>
+            </div>
             <label className="text-xs font-semibold">
                 Amount Paid (₱, optional)
                 <input
@@ -2246,8 +2835,9 @@ function Dashboard({
                     step="0.01"
                     value={data.amount_paid}
                     onChange={(e) => setData('amount_paid', e.target.value)}
+                    readOnly={previewPaymentConfirmed}
                     placeholder={data.fee}
-                    className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm"
+                    className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary"
                 />
             </label>
         </div>
@@ -2902,13 +3492,6 @@ function Dashboard({
                     .replace(/^purok\s+/i, '')
                     .toUpperCase() || '__________';
             const permitYear = new Date().getFullYear();
-            const paymentDate = new Date()
-                .toLocaleDateString('en-GB', {
-                    day: 'numeric',
-                    month: 'long',
-                    year: 'numeric',
-                })
-                .toUpperCase();
             return (
                 <div className="certificate-copy certificate-tricycle-copy">
                     <div className="tricycle-identity">
@@ -3017,19 +3600,20 @@ function Dashboard({
                             CONTROL NO.:{' '}
                             <u>{data.control_no || '____________'}</u>
                         </p>
+                        {previewPaymentConfirmed && (
+                            <p>
+                                OR NUMBER:{' '}
+                                <u>{previewPayment?.orNumber}</u>
+                            </p>
+                        )}
                         <p>
-                            DATE: <u>{paymentDate}</u>
+                            DATE: <u>{previewPaymentDate}</u>
                         </p>
-                        <p>
-                            AMOUNT PD.:{' '}
-                            <u>
-                                ₱{' '}
-                                {Number(data.fee || 0).toLocaleString('en-PH', {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 2,
-                                })}
-                            </u>
-                        </p>
+                        {previewPaymentConfirmed && (
+                            <p>
+                                AMOUNT PD.: <u>₱ {previewPaymentAmount}</u>
+                            </p>
+                        )}
                     </div>
                     <div className="certificate-authority">
                         <p>By the Authority of the Punong Barangay,</p>
@@ -3063,9 +3647,6 @@ function Dashboard({
                     .replace(/^purok\s+/i, '')
                     .toUpperCase() || '__________';
             const permitYear = new Date().getFullYear();
-            const paymentDate = data.receipt_date
-                ? data.receipt_date.split('-').reverse().join('-')
-                : '____________';
             return (
                 <div className="certificate-copy certificate-tricycle-copy certificate-store-copy">
                     <div className="tricycle-identity">
@@ -3178,24 +3759,20 @@ function Dashboard({
                             CONTROL NO.:{' '}
                             <u>{data.control_no || '____________'}</u>
                         </p>
+                        {previewPaymentConfirmed && (
+                            <p>
+                                OR NUMBER:{' '}
+                                <u>{previewPayment?.orNumber}</u>
+                            </p>
+                        )}
                         <p>
-                            OR NUMBER: <u>{data.or_number || '____________'}</u>
+                            DATE: <u>{previewPaymentDate}</u>
                         </p>
-                        <p>
-                            DATE: <u>{paymentDate}</u>
-                        </p>
-                        <p>
-                            AMOUNT PD.:{' '}
-                            <u>
-                                ₱{' '}
-                                {Number(
-                                    data.amount_paid || data.fee || 0,
-                                ).toLocaleString('en-PH', {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 2,
-                                })}
-                            </u>
-                        </p>
+                        {previewPaymentConfirmed && (
+                            <p>
+                                AMOUNT PD.: <u>₱ {previewPaymentAmount}</u>
+                            </p>
+                        )}
                     </div>
                     <div className="certificate-authority">
                         <p>By the Authority of the Punong Barangay,</p>
@@ -3462,6 +4039,7 @@ function Dashboard({
                             setModalMode('qr');
                             setIsModalOpen(true);
                             setFormStep(1);
+                            setPreviewPayment(null);
                             setScanError(null);
                             if (!generationOutcomeUnknownRef.current) {
                                 setGenerationError(null);
@@ -3560,46 +4138,16 @@ function Dashboard({
                         </div>
 
                         <div className="relative sm:shrink-0">
-                            <button
-                                ref={popoverButtonRef}
-                                type="button"
-                                onClick={() => setPopoverOpen((open) => !open)}
-                                aria-label="Open filters"
-                                aria-expanded={popoverOpen}
-                                aria-haspopup="true"
-                                className="text-ink hover:bg-surface flex w-full items-center justify-center gap-2 rounded-lg border border-[#c2cbd4] bg-white px-3 py-2 text-sm font-medium transition-colors sm:w-auto"
-                            >
-                                <svg
-                                    xmlns="http://www.w3.org/2000/svg"
-                                    viewBox="0 0 20 20"
-                                    fill="currentColor"
-                                    className="h-4 w-4"
-                                    aria-hidden="true"
-                                >
-                                    <path d="M3 5.75A.75.75 0 0 1 3.75 5h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 5.75Zm2 4.25a.75.75 0 0 1 .75-.75h8.5a.75.75 0 0 1 0 1.5h-8.5a.75.75 0 0 1-.75-.75Zm3 4.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z" />
-                                </svg>
-                                Filters
-                                {activeFilterCount > 0 && (
-                                    <span className="bg-brand inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-xs font-semibold text-white">
-                                        {activeFilterCount}
-                                    </span>
-                                )}
-                            </button>
+                            <FilterButton onClick={() => setPopoverOpen(true)} activeCount={activeFilterCount} />
 
-                            {popoverOpen && (
-                                <div
-                                    ref={popoverRef}
-                                    role="dialog"
-                                    aria-label={
-                                        activeTab === 'issued'
-                                            ? 'Filter certificate issuances'
-                                            : activeTab === 'all'
-                                              ? 'Filter all certificate records'
-                                              : 'Filter certificate requests'
-                                    }
-                                    className="absolute right-0 z-30 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-lg border border-[#c2cbd4] bg-white p-4 shadow-lg"
-                                >
-                                    <div className="space-y-3">
+                            <FilterPopup
+                                open={popoverOpen}
+                                onClose={() => setPopoverOpen(false)}
+                                onApply={() => { applyFilters(); setPopoverOpen(false); }}
+                                onReset={() => { clearFilters(); setPopoverOpen(false); }}
+                                title="Filter Certificate Records"
+                                description="Narrow records by status, type, and date range."
+                            >
                                         {activeTab === 'issued' ? (
                                             <>
                                                 <div>
@@ -3877,7 +4425,7 @@ function Dashboard({
                                                         className="w-full rounded-lg border border-[#c2cbd4] bg-white px-3 py-2 text-sm"
                                                     >
                                                         <option value="">
-                                                            All statuses
+                                                            All Statuses
                                                         </option>
                                                         {statuses.map(
                                                             (status) => (
@@ -3887,7 +4435,9 @@ function Dashboard({
                                                                         status
                                                                     }
                                                                 >
-                                                                    {status}
+                                                                    {statusLabel(
+                                                                        status,
+                                                                    )}
                                                                 </option>
                                                             ),
                                                         )}
@@ -3932,28 +4482,29 @@ function Dashboard({
                                                 </div>
                                             </>
                                         )}
-                                    </div>
-
-                                    <div className="mt-4 flex items-center justify-end gap-2 border-t border-[#c2cbd4] pt-3">
-                                        <button
-                                            type="button"
-                                            onClick={clearFilters}
-                                            className="hover:bg-surface rounded-lg px-3 py-1.5 text-sm font-medium text-[#6e747c]"
-                                        >
-                                            Clear
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={applyFilters}
-                                            className="bg-brand hover:bg-brand-deep rounded-lg px-4 py-1.5 text-sm font-medium text-white"
-                                        >
-                                            Apply Filters
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-                        </div>
+                            </FilterPopup>
                     </div>
+                    </div>
+
+                    {activeFilterCount > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 border-b border-[#c2cbd4] px-4 py-2">
+                            {activeTab !== 'issued' && activeTab !== 'all' && statusQuery && (
+                                <button type="button" onClick={() => { setStatusQuery(''); router.get('/clerk/certificates', { ...currentQuery(), status: '', page: 1 }, { preserveState: true, replace: true }); }} className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand-deep">Status: {statusQuery} <span aria-hidden>×</span></button>
+                            )}
+                            {activeTab !== 'issued' && activeTab !== 'all' && certificateQuery && (
+                                <button type="button" onClick={() => { setCertificateQuery(''); router.get('/clerk/certificates', { ...currentQuery(), certificate_id: '', page: 1 }, { preserveState: true, replace: true }); }} className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand-deep">Type: {certificateOptions.find((t) => String(t.id) === String(certificateQuery))?.name ?? certificateQuery} <span aria-hidden>×</span></button>
+                            )}
+                            {((activeTab === 'requests' && (dateFromQuery || dateToQuery)) || (activeTab === 'issued' && (issuedDateFromQuery || issuedDateToQuery)) || (activeTab === 'all' && (allDateFromQuery || allDateToQuery))) && (
+                                <button type="button" onClick={() => {
+                                    if (activeTab === 'issued') { setIssuedDateFromQuery(''); setIssuedDateToQuery(''); }
+                                    else if (activeTab === 'all') { setAllDateFromQuery(''); setAllDateToQuery(''); }
+                                    else { setDateFromQuery(''); setDateToQuery(''); }
+                                    router.get('/clerk/certificates', { ...currentQuery(), date_from: '', date_to: '', page: 1 }, { preserveState: true, replace: true });
+                                }} className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand-deep">Date: {(activeTab==='issued'?issuedDateFromQuery:activeTab==='all'?allDateFromQuery:dateFromQuery) || '…'} - {(activeTab==='issued'?issuedDateToQuery:activeTab==='all'?allDateToQuery:dateToQuery) || '…'} <span aria-hidden>×</span></button>
+                            )}
+                            <button type="button" onClick={clearFilters} className="text-xs font-medium text-brand hover:underline">Clear all</button>
+                        </div>
+                    )}
 
                     {activeTab === 'all' && (
                         <div className="border-b border-[#c2cbd4] bg-blue-50 px-4 py-2 text-xs text-blue-800">
@@ -4167,7 +4718,7 @@ function Dashboard({
                                                         <span
                                                             className={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${STATUS_STYLES[row.status] ?? 'bg-secondary text-ink'}`}
                                                         >
-                                                            {row.status}
+                                                            {statusLabel(row.status)}
                                                         </span>
                                                     )}
                                                 </td>
@@ -4213,19 +4764,19 @@ function Dashboard({
                                                 Loading…
                                             </td>
                                         </tr>
-                                    ) : requests.data.length === 0 ? (
-                                        <tr>
-                                            <td
-                                                colSpan={6}
-                                                className="px-4 py-10 text-center text-sm text-[#6e747c]"
-                                            >
-                                                {hasFilters
-                                                    ? 'No requests match your search or filters.'
-                                                    : 'No certificate requests yet.'}
-                                            </td>
-                                        </tr>
-                                    ) : (
-                                        requests.data.map((row) => (
+                                                    ) : activeRequestRows.length === 0 ? (
+                                                        <tr>
+                                                            <td
+                                                                colSpan={6}
+                                                                className="px-4 py-10 text-center text-sm text-[#6e747c]"
+                                                            >
+                                                                {hasFilters
+                                                                    ? 'No active requests match your search or filters.'
+                                                                    : 'No certificate requests yet.'}
+                                                            </td>
+                                                        </tr>
+                                                    ) : (
+                                                        activeRequestRows.map((row) => (
                                             <tr
                                                 key={row.id}
                                                 className="hover:bg-surface"
@@ -4250,7 +4801,7 @@ function Dashboard({
                                                     <span
                                                         className={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${STATUS_STYLES[row.status] ?? 'bg-secondary text-ink'}`}
                                                     >
-                                                        {row.status}
+                                                        {statusLabel(row.status)}
                                                     </span>
                                                 </td>
                                                 <td className="text-ink-muted px-4 py-3">
@@ -4357,7 +4908,7 @@ function Dashboard({
                                 className={`flex max-h-[92vh] ${formStep === 2 ? 'w-[calc(100vw-2rem)] max-w-6xl' : 'w-[calc(100vw-2rem)] max-w-7xl'} flex-col overflow-hidden rounded-lg bg-white shadow-xl`}
                             >
                                 <div className="bg-brand flex shrink-0 items-center justify-between px-5 py-3 text-white">
-                                    <h3 className="text-lg font-semibold">
+                                    <h3 className="text-lg font-semibold text-white">
                                         {formStep === 1
                                             ? 'Issue New Certificate'
                                             : 'Full-Design Certificate Preview'}
@@ -4403,6 +4954,7 @@ function Dashboard({
                                                 className="grid grid-cols-1 gap-5 p-4 sm:p-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]"
                                             >
                                                 <div className="min-w-0 space-y-4 lg:max-h-[calc(92vh-11rem)] lg:overflow-y-auto lg:pr-4">
+                                                    <div className="rounded-lg border bg-white p-3"><p className="text-xs font-semibold uppercase tracking-wide text-brand">Resident Information</p></div>
                                                     {modalMode === 'qr' ? (
                                                         <div className="space-y-4">
                                                             <div className="border-line bg-canvas rounded-lg border-2 border-dashed px-4 py-6">
@@ -4561,6 +5113,7 @@ function Dashboard({
                                                                 </div>
                                                             </div>
 
+                                                            <div className="rounded-lg border bg-white p-3"><p className="text-xs font-semibold uppercase tracking-wide text-brand">Certificate Details</p></div>
                                                             <div>
                                                                 <label className="text-ink-muted mb-1 block text-xs font-semibold uppercase">
                                                                     Certificate
@@ -4970,40 +5523,9 @@ function Dashboard({
                                                             )}
 
                                                             <div className="grid grid-cols-2 gap-4">
-                                                                <div>
-                                                                    <label className="text-ink-muted mb-1 block text-xs font-semibold uppercase">
-                                                                        Fee (₱)
-                                                                    </label>
-                                                                    <input
-                                                                        type="text"
-                                                                        inputMode="decimal"
-                                                                        value={
-                                                                            data.fee
-                                                                        }
-                                                                        onChange={(
-                                                                            event,
-                                                                        ) =>
-                                                                            setData(
-                                                                                'fee',
-                                                                                event
-                                                                                    .target
-                                                                                    .value,
-                                                                            )
-                                                                        }
-                                                                        readOnly={
-                                                                            data.certificate_request_id !==
-                                                                                ''
-                                                                            || certificateFees[
-                                                                                data.certificate_type
-                                                                            ] !==
-                                                                                undefined
-                                                                        }
-                                                                        className="read-only:bg-secondary w-full rounded-lg border px-3 py-2 text-sm"
-                                                                    />
-                                                                </div>
                                                                 {data.certificate_type !==
                                                                     DELAYED_PSA_TYPE && (
-                                                                    <div>
+                                                                    <div className="col-span-2">
                                                                         {/* The Marriage Cohabitation and the Residency
                                                                     templates state their own purpose, so the
                                                                     generic purpose input is not collected for
@@ -5035,6 +5557,45 @@ function Dashboard({
                                                                                     />
                                                                                 </>
                                                                             )}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+
+                                                            <div className="rounded-lg border bg-slate-50 p-4 space-y-3">
+                                                                <div>
+                                                                    <p className="text-xs font-semibold text-[#0b2b5e]">Fee Assessment</p>
+                                                                    <p className="text-[11px] text-[#6e747c]">Select Paid or Free/Waived. OR and Amount Paid appear only when confirming actual payment.</p>
+                                                                </div>
+                                                                <div className="flex flex-wrap gap-2">
+                                                                    <button type="button" onClick={() => { setPaymentIntent('paid'); setConfirmingActualPayment(false); if (Number(data.fee || 0) <= 0) setData('fee', normalizeFeeDraft(certificateFees[data.certificate_type] ?? '0')); }} className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${paymentIntent === 'paid' ? 'bg-brand text-white border-brand' : 'bg-white text-ink border-line-soft'}`}>Paid</button>
+                                                                    <button type="button" onClick={() => { setPaymentIntent('free'); setConfirmingActualPayment(false); setData('fee', '0'); setData('or_number', ''); setData('amount_paid', '0'); }} className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${paymentIntent === 'free' ? 'bg-brand text-white border-brand' : 'bg-white text-ink border-line-soft'}`}>Free / Waived</button>
+                                                                </div>
+                                                                {paymentIntent === 'free' ? (
+                                                                    <label className="block text-xs font-semibold">Exemption / Waiver Reason
+                                                                        <input type="text" value={waiveReason} onChange={(e) => setWaiveReason(e.target.value)} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm" placeholder="Reason for free/waived certificate" />
+                                                                    </label>
+                                                                ) : (
+                                                                    <div className="space-y-2">
+                                                                        <label className="block text-xs font-semibold">Assessed Fee (₱)
+                                                                            <input type="number" min="0" step="0.01" value={data.fee} onChange={(e) => setData('fee', e.target.value)} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm" />
+                                                                        </label>
+                                                                        <label className="flex items-center gap-2 text-xs font-semibold">
+                                                                            <input type="checkbox" checked={confirmingActualPayment} onChange={(e) => { setConfirmingActualPayment(e.target.checked); if (!e.target.checked) { setData('or_number', ''); setData('amount_paid', ''); } }} />
+                                                                            Actual payment received now
+                                                                        </label>
+                                                                        {confirmingActualPayment && (
+                                                                            <div className="grid grid-cols-1 gap-3 rounded-lg border bg-blue-50 p-3 sm:grid-cols-2">
+                                                                                <label className="text-xs font-semibold">OR Number
+                                                                                    <input type="text" value={data.or_number} onChange={(e) => setData('or_number', e.target.value)} readOnly={previewPaymentConfirmed} maxLength={100} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary" />
+                                                                                </label>
+                                                                                <label className="text-xs font-semibold">Amount Paid (₱)
+                                                                                    <input type="number" min="0" step="0.01" value={data.amount_paid} onChange={(e) => setData('amount_paid', e.target.value)} readOnly={previewPaymentConfirmed} placeholder={data.fee} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary" />
+                                                                                </label>
+                                                                                <div className="text-xs font-semibold sm:col-span-2">Receipt Date
+                                                                                    <p className="text-ink mt-1 rounded-lg border bg-white px-3 py-2 text-sm">{previewPaymentConfirmed ? formatCertificatePaymentDate(previewPayment?.date) : 'Recorded automatically on confirmation'}</p>
+                                                                                </div>
+                                                                            </div>
+                                                                        )}
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -5751,40 +6312,9 @@ function Dashboard({
                                                             )}
 
                                                             <div className="grid grid-cols-2 gap-4">
-                                                                <div>
-                                                                    <label className="text-ink-muted mb-1 block text-xs font-semibold uppercase">
-                                                                        Fee (₱)
-                                                                    </label>
-                                                                    <input
-                                                                        type="text"
-                                                                        inputMode="decimal"
-                                                                        value={
-                                                                            data.fee
-                                                                        }
-                                                                        onChange={(
-                                                                            event,
-                                                                        ) =>
-                                                                            setData(
-                                                                                'fee',
-                                                                                event
-                                                                                    .target
-                                                                                    .value,
-                                                                            )
-                                                                        }
-                                                                        readOnly={
-                                                                            data.certificate_request_id !==
-                                                                                ''
-                                                                            || certificateFees[
-                                                                                data.certificate_type
-                                                                            ] !==
-                                                                                undefined
-                                                                        }
-                                                                        className="read-only:bg-secondary w-full rounded-lg border px-3 py-2 text-sm"
-                                                                    />
-                                                                </div>
                                                                 {data.certificate_type !==
                                                                     DELAYED_PSA_TYPE && (
-                                                                    <div>
+                                                                    <div className="col-span-2">
                                                                         {/* The Marriage Cohabitation and the Residency
                                                                     templates state their own purpose, so the
                                                                     generic purpose input is not collected for
@@ -5816,6 +6346,45 @@ function Dashboard({
                                                                                     />
                                                                                 </>
                                                                             )}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+
+                                                            <div className="rounded-lg border bg-slate-50 p-4 space-y-3">
+                                                                <div>
+                                                                    <p className="text-xs font-semibold text-[#0b2b5e]">Fee Assessment</p>
+                                                                    <p className="text-[11px] text-[#6e747c]">Select Paid or Free/Waived. OR and Amount Paid appear only when confirming actual payment.</p>
+                                                                </div>
+                                                                <div className="flex flex-wrap gap-2">
+                                                                    <button type="button" onClick={() => { setPaymentIntent('paid'); setConfirmingActualPayment(false); if (Number(data.fee || 0) <= 0) setData('fee', normalizeFeeDraft(certificateFees[data.certificate_type] ?? '0')); }} className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${paymentIntent === 'paid' ? 'bg-brand text-white border-brand' : 'bg-white text-ink border-line-soft'}`}>Paid</button>
+                                                                    <button type="button" onClick={() => { setPaymentIntent('free'); setConfirmingActualPayment(false); setData('fee', '0'); setData('or_number', ''); setData('amount_paid', '0'); }} className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${paymentIntent === 'free' ? 'bg-brand text-white border-brand' : 'bg-white text-ink border-line-soft'}`}>Free / Waived</button>
+                                                                </div>
+                                                                {paymentIntent === 'free' ? (
+                                                                    <label className="block text-xs font-semibold">Exemption / Waiver Reason
+                                                                        <input type="text" value={waiveReason} onChange={(e) => setWaiveReason(e.target.value)} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm" placeholder="Reason for free/waived certificate" />
+                                                                    </label>
+                                                                ) : (
+                                                                    <div className="space-y-2">
+                                                                        <label className="block text-xs font-semibold">Assessed Fee (₱)
+                                                                            <input type="number" min="0" step="0.01" value={data.fee} onChange={(e) => setData('fee', e.target.value)} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm" />
+                                                                        </label>
+                                                                        <label className="flex items-center gap-2 text-xs font-semibold">
+                                                                            <input type="checkbox" checked={confirmingActualPayment} onChange={(e) => { setConfirmingActualPayment(e.target.checked); if (!e.target.checked) { setData('or_number', ''); setData('amount_paid', ''); } }} />
+                                                                            Actual payment received now
+                                                                        </label>
+                                                                        {confirmingActualPayment && (
+                                                                            <div className="grid grid-cols-1 gap-3 rounded-lg border bg-blue-50 p-3 sm:grid-cols-2">
+                                                                                <label className="text-xs font-semibold">OR Number
+                                                                                    <input type="text" value={data.or_number} onChange={(e) => setData('or_number', e.target.value)} readOnly={previewPaymentConfirmed} maxLength={100} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary" />
+                                                                                </label>
+                                                                                <label className="text-xs font-semibold">Amount Paid (₱)
+                                                                                    <input type="number" min="0" step="0.01" value={data.amount_paid} onChange={(e) => setData('amount_paid', e.target.value)} readOnly={previewPaymentConfirmed} placeholder={data.fee} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm read-only:bg-secondary" />
+                                                                                </label>
+                                                                                <div className="text-xs font-semibold sm:col-span-2">Receipt Date
+                                                                                    <p className="text-ink mt-1 rounded-lg border bg-white px-3 py-2 text-sm">{previewPaymentConfirmed ? formatCertificatePaymentDate(previewPayment?.date) : 'Recorded automatically on confirmation'}</p>
+                                                                                </div>
+                                                                            </div>
+                                                                        )}
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -6028,7 +6597,12 @@ function Dashboard({
                                                             </p>
                                                         </div>
                                                     )}
-                                                    <div className="mt-4 flex justify-end border-t pt-4">
+                                                    <div className="sticky bottom-0 z-10 mt-4 flex flex-wrap justify-end gap-2 border-t bg-white pt-4 pb-1">
+                                                        {paymentIntent === 'paid' && !confirmingActualPayment && (data.certificate_request_id || data.resident_id) ? (
+                                                            <button type="button" onClick={() => void handleSaveForPayment()} disabled={saveForPaymentLoading} className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-amber-700 disabled:opacity-50">
+                                                                {saveForPaymentLoading ? 'Saving...' : 'Save for Payment'}
+                                                            </button>
+                                                        ) : null}
                                                         <button
                                                             type="submit"
                                                             className="bg-brand shadow-card hover:bg-brand-deep rounded-lg px-4 py-2 text-sm font-medium text-white"
@@ -6060,6 +6634,9 @@ function Dashboard({
                                                                 }
                                                                 controlNumber={
                                                                     data.control_no
+                                                                }
+                                                                payment={
+                                                                    previewPayment
                                                                 }
                                                                 punong_barangay={
                                                                     currentCaptain
@@ -6119,6 +6696,7 @@ function Dashboard({
                                                     controlNumber={
                                                         data.control_no
                                                     }
+                                                    payment={previewPayment}
                                                     punong_barangay={
                                                         currentCaptain
                                                     }
@@ -6147,44 +6725,49 @@ function Dashboard({
                                                 <div className="flex gap-2">
                                                     <button
                                                         type="button"
-                                                        onClick={() =>
-                                                            void handleFinalSubmit(
-                                                                'print',
-                                                            )
-                                                        }
-                                                        disabled={
-                                                            !documentPreviewReady ||
-                                                            generationLoading ||
-                                                            generationOutcomeUnknown ||
-                                                            !canIssueCertificate ||
-                                                            controlNumberLoading ||
-                                                            !data.control_no
-                                                        }
+                                                        onClick={() => void handleFinalSubmit('print')}
+                                                        disabled={!documentPreviewReady || generationLoading || generationOutcomeUnknown || controlNumberLoading || !data.control_no || !requestDetails?.issuance || (paymentIntent === 'paid' && !previewPaymentConfirmed)}
                                                         className="border-line text-ink shadow-card hover:bg-canvas rounded-lg border bg-white px-4 py-2 text-sm font-medium disabled:opacity-50"
                                                     >
                                                         Print Certificate
                                                     </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                            void handleFinalSubmit(
-                                                                'download',
-                                                            )
-                                                        }
-                                                        disabled={
-                                                            processing ||
-                                                            generationLoading ||
-                                                            generationOutcomeUnknown ||
-                                                            !canIssueCertificate ||
-                                                            controlNumberLoading ||
-                                                            !data.control_no
-                                                        }
-                                                        className={`rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-blue-700 ${processing || generationLoading || generationOutcomeUnknown || !canIssueCertificate || controlNumberLoading || !data.control_no ? 'cursor-not-allowed opacity-50' : ''}`}
-                                                    >
-                                                        {generationLoading
-                                                            ? 'Generating & downloading...'
-                                                            : 'Confirm & Download PDF'}
-                                                    </button>
+                                                    {requestDetails?.issuance ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => void handleFinalSubmit('download')}
+                                                            disabled={generationLoading || controlNumberLoading || !data.control_no}
+                                                            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                                        >
+                                                            {generationLoading ? 'Preparing...' : 'Download PDF'}
+                                                        </button>
+                                                    ) : paymentIntent === 'free' ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => void handleFinalSubmit('download')}
+                                                            disabled={processing || generationLoading || generationOutcomeUnknown || controlNumberLoading || !data.control_no}
+                                                            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                                        >
+                                                            {generationLoading ? 'Issuing...' : 'Issue Certificate'}
+                                                        </button>
+                                                    ) : confirmingActualPayment ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => void handleFinalSubmit('confirm_and_issue')}
+                                                            disabled={processing || generationLoading || generationOutcomeUnknown || controlNumberLoading || !data.control_no}
+                                                            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                                        >
+                                                            {generationLoading ? 'Confirming & Issuing...' : 'Confirm Payment & Issue'}
+                                                        </button>
+                                                    ) : (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => void handleSaveForPayment()}
+                                                            disabled={saveForPaymentLoading || generationLoading || controlNumberLoading || !data.control_no}
+                                                            className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white shadow-md hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                                        >
+                                                            {saveForPaymentLoading ? 'Saving...' : 'Save for Payment'}
+                                                        </button>
+                                                    )}
                                                 </div>
                                             </div>
                                             {controlNumberError && (
@@ -6212,10 +6795,10 @@ function Dashboard({
                 )}
 
                 {requestDetailsOpen && (
-                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="request-details-title">
                         <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg bg-white shadow-xl">
                             <div className="bg-brand flex shrink-0 items-center justify-between px-5 py-3 text-white">
-                                <h3 className="text-lg font-semibold">
+                                <h3 id="request-details-title" className="text-lg font-semibold">
                                     Certificate Request Details
                                 </h3>
                                 <button
@@ -6238,90 +6821,40 @@ function Dashboard({
                                     </div>
                                 ) : requestDetails ? (
                                     <div className="space-y-5">
-                                        <div className="grid gap-3 text-sm sm:grid-cols-2">
-                                            <div>
-                                                <p className="text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                    Reference
-                                                </p>
-                                                <p className="text-ink-strong font-mono font-medium">
-                                                    {requestDetails.reference}
-                                                </p>
+                                        <div className="rounded-lg border border-[#c2cbd4] bg-white p-3">
+                                            <p className="mb-2 text-[10px] font-semibold tracking-wide text-brand uppercase">Resident Information</p>
+                                            <div className="grid gap-2 text-sm sm:grid-cols-2">
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Name</p><p className="text-ink-strong font-medium">{requestDetails.resident.name}</p></div>
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Resident No.</p><p className="text-ink-strong font-mono text-xs">{requestDetails.resident.resident_number ?? '—'}</p></div>
                                             </div>
-                                            <div>
-                                                <p className="text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                    Certificate
-                                                </p>
-                                                <p className="text-ink-strong font-medium">
-                                                    {requestDetails.certificate}
-                                                </p>
-                                                {!requestDetails.template_available && (
-                                                    <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                                                        This service does not
-                                                        yet have a supported
-                                                        certificate layout. The
-                                                        request remains
-                                                        available for review.
-                                                    </p>
-                                                )}
-                                            </div>
-                                            <div>
-                                                <p className="text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                    Resident
-                                                </p>
-                                                <p className="text-ink-strong font-medium">
-                                                    {
-                                                        requestDetails.resident
-                                                            .name
-                                                    }
-                                                </p>
-                                                <p className="text-xs text-[#6e747c]">
-                                                    {requestDetails.resident
-                                                        .resident_number ?? '—'}
-                                                </p>
-                                            </div>
-                                            <div>
-                                                <p className="text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                    Purpose
-                                                </p>
-                                                <p className="text-ink-strong">
-                                                    {requestDetails.purpose ||
-                                                        '—'}
-                                                </p>
-                                            </div>
-                                            <div>
-                                                <p className="text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                    Assessed Fee
-                                                </p>
-                                                <p className="text-ink-strong">
-                                                    ₱{requestDetails.fee}
-                                                </p>
-                                            </div>
+                                        </div>
 
+                                        <div className="rounded-lg border border-[#c2cbd4] bg-white p-3">
+                                            <p className="mb-2 text-[10px] font-semibold tracking-wide text-brand uppercase">Certificate Request Information</p>
+                                            <div className="grid gap-2 text-sm sm:grid-cols-2">
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Reference</p><p className="text-ink-strong font-mono font-medium">{requestDetails.reference}</p></div>
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Certificate</p><p className="text-ink-strong font-medium">{requestDetails.certificate}</p></div>
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Submitted</p><p className="text-ink-strong">{requestDetails.submitted_at ?? '—'}</p></div>
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Status</p><p className="text-ink-strong">{statusLabel(requestDetails.status)}</p></div>
+                                            </div>
+                                            {!requestDetails.template_available && (
+                                                <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">This service does not yet have a supported certificate layout. The request remains available for review.</p>
+                                            )}
                                             {requestDetails.issuance && (
-                                                <div className="border-brand-muted bg-brand-soft rounded-lg border p-2.5 sm:col-span-2">
-                                                    <p className="text-brand-deep text-[10px] font-semibold tracking-wide uppercase">
-                                                        Certificate Issued
-                                                    </p>
-                                                    <p className="text-brand-deep text-xs font-medium">
-                                                        Reference:{' '}
-                                                        <span className="font-mono">
-                                                            {
-                                                                requestDetails
-                                                                    .issuance
-                                                                    .reference
-                                                            }
-                                                        </span>
-                                                    </p>
-                                                    <p className="text-brand-deep text-[11px]">
-                                                        Issued on{' '}
-                                                        {
-                                                            requestDetails
-                                                                .issuance
-                                                                .issued_at
-                                                        }
-                                                    </p>
+                                                <div className="mt-2 rounded-lg border border-brand-muted bg-brand-soft p-2.5">
+                                                    <p className="text-brand-deep text-[10px] font-semibold tracking-wide uppercase">Certificate Issued</p>
+                                                    <p className="text-brand-deep text-xs font-medium">Reference: <span className="font-mono">{requestDetails.issuance.reference}</span></p>
+                                                    <p className="text-brand-deep text-[11px]">Issued on {requestDetails.issuance.issued_at}</p>
                                                 </div>
                                             )}
+                                        </div>
+
+                                        <div className="rounded-lg border border-[#c2cbd4] bg-white p-3">
+                                            <p className="mb-2 text-[10px] font-semibold tracking-wide text-brand uppercase">Purpose and Request Details</p>
+                                            <div className="grid gap-2 text-sm sm:grid-cols-2">
+                                                <div className="sm:col-span-2"><p className="text-[10px] text-[#6e747c] uppercase">Purpose</p><p className="text-ink-strong">{requestDetails.purpose || '—'}</p></div>
+                                                <div><p className="text-[10px] text-[#6e747c] uppercase">Assessed Fee</p><p className="text-ink-strong">{formatClerkFee(requestDetails.fee, requestDetails.feeAssessmentState)}</p></div>
+                                            </div>
                                         </div>
 
                                         {(requestDetails.business_name ||
@@ -6353,6 +6886,83 @@ function Dashboard({
                                             </div>
                                         )}
 
+                                        {requestDetails.record_verification && (() => {
+                                            const rows = requestDetails.record_verification.rows ?? [];
+                                            const hasVerifiedDerogatory = rows.some((r) => (r.verification_status || '').includes('verified_derogatory'));
+                                            const hasLuponCase = rows.length > 0;
+                                            const tone = hasVerifiedDerogatory ? 'red' : hasLuponCase ? 'amber' : 'emerald';
+                                            const boxClass = tone === 'red'
+                                                ? 'border-red-300 bg-red-50/60'
+                                                : tone === 'amber'
+                                                    ? 'border-amber-300 bg-amber-50/40'
+                                                    : 'border-emerald-200 bg-emerald-50/40';
+                                            const labelClass = tone === 'red' ? 'text-red-900' : tone === 'amber' ? 'text-amber-900' : 'text-emerald-900';
+                                            const badgeClass = tone === 'red'
+                                                ? 'bg-red-100 text-red-800'
+                                                : tone === 'amber'
+                                                    ? 'bg-amber-100 text-amber-800'
+                                                    : 'bg-emerald-100 text-emerald-800';
+                                            const badgeText = hasVerifiedDerogatory
+                                                ? 'Has Verified Derogatory Record'
+                                                : hasLuponCase
+                                                    ? 'Has Lupon Case — For Review'
+                                                    : 'No linked Lupon case';
+                                            return (
+                                                <div className={`rounded-lg border p-3 ${boxClass}`}>
+                                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                                        <p className={`text-[10px] font-semibold tracking-wide uppercase ${labelClass}`}>Record Verification Warning</p>
+                                                        <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>{badgeText}</span>
+                                                    </div>
+                                                    <p className={`mt-1 text-[11px] ${labelClass}`}>
+                                                        {hasVerifiedDerogatory
+                                                            ? 'This resident has a verified derogatory record. Review the case details before proceeding. This does not automatically reject the certificate unless policy requires it.'
+                                                            : hasLuponCase
+                                                                ? 'This resident has a linked Lupon case for review. This does not automatically classify the resident as derogatory and does not automatically reject the certificate.'
+                                                                : 'No linked Lupon case or verified derogatory finding found for this resident.'}
+                                                    </p>
+                                                    {hasLuponCase && (
+                                                        <p className="mt-1 text-[11px] text-[#6e747c]">Matches are informational; complainant/respondent roles and verification status are shown below.</p>
+                                                    )}
+                                                    <button type="button" onClick={() => setRecordVerificationExpanded((v) => !v)} className="mt-2 text-xs font-semibold text-brand hover:underline">
+                                                        {recordVerificationExpanded ? 'Hide Records' : 'View Records'}
+                                                    </button>
+                                                    {recordVerificationExpanded && (
+                                                        <div className="mt-2 space-y-2">
+                                                            {rows.length === 0 ? (
+                                                                <p className="text-xs text-[#6e747c]">No linked Lupon case or verified derogatory finding found for this resident.</p>
+                                                            ) : rows.map((r, i) => (
+                                                                <div key={i} className="rounded border border-[#eef1f5] bg-white/70 px-2 py-1.5 text-xs">
+                                                                    <div className="font-medium text-ink-strong">{r.record_source} - {r.official_reference_number || 'No reference'}</div>
+                                                                    <div className="text-[#6e747c]">{r.resident_role || 'Role'} | {r.record_date || 'No date'} | {r.case_disposition || 'No disposition'} | {(r.verification_status || 'for_review').replaceAll('_', ' ')}</div>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
+
+                                        {requestDetails.no_derogatory && (
+                                            <div className="rounded-lg border border-amber-200 bg-amber-50/40 p-3">
+                                                <p className="text-[10px] font-semibold tracking-wide text-amber-900 uppercase">No Derogatory Review Checklist</p>
+                                                <p className="mt-1 text-[11px] text-amber-900">Confidential staff review only. Review linked Lupon cases and authorized verification records before clearance.</p>
+                                                <div className="mt-2 space-y-2 text-sm">
+                                                    <label className="flex items-center gap-2"><input type="checkbox" checked={noDerogatoryDraft.lupon_record_check} onChange={e=>setNoDerogatoryDraft(d=>({...d,lupon_record_check:e.target.checked}))} /> Lupon case/record verification check completed</label>
+                                                    <label className="block text-xs text-[#6e747c]">Clearance status
+                                                        <select value={noDerogatoryDraft.clearance_status} onChange={e=>setNoDerogatoryDraft(d=>({...d,clearance_status:e.target.value}))} className="mt-1 w-full rounded border px-2 py-1 text-sm"><option value="pending">Pending</option><option value="cleared">Cleared</option><option value="not_cleared">Not Cleared</option><option value="on_hold">On Hold</option></select>
+                                                    </label>
+                                                    <label className="block text-xs text-[#6e747c]">Confidential notes
+                                                        <textarea value={noDerogatoryDraft.clerk_notes} onChange={e=>setNoDerogatoryDraft(d=>({...d,clerk_notes:e.target.value}))} className="mt-1 w-full rounded border px-2 py-1 text-sm" rows={3} />
+                                                    </label>
+                                                    <div className="flex items-center gap-2">
+                                                        <button type="button" onClick={()=>void saveNoDerogatoryReview()} className="rounded bg-brand px-3 py-1.5 text-xs font-semibold text-white">Save Checklist</button>
+                                                        <span className="text-[11px] text-[#6e747c]">{requestDetails.no_derogatory.revalidation_required ? 'Revalidation required before clearance/release.' : 'Checklist captured.'}</span>
+                                                    </div>
+                                                    {!requestDetails.no_derogatory.enabled && <p className="text-[11px] text-amber-800">No Derogatory certificate type is disabled by default in production until policy configuration is completed.</p>}
+                                                </div>
+                                            </div>
+                                        )}
+
                                         {requestDetails.collection &&
                                             requestDetails.status !==
                                                 'For Payment' && (
@@ -6380,349 +6990,213 @@ function Dashboard({
                                                 </div>
                                             )}
 
-                                        {requestDetails.fee_assessment_allowed && (
+                                        {(requestDetails.canAssessFee ??
+                                            requestDetails.fee_assessment_allowed) && (
                                             <div className="border-brand/30 shadow-card rounded-lg border bg-[#f7f5ee] p-3.5">
                                                 <p className="text-brand mb-2 text-[10px] font-semibold tracking-wide uppercase">
-                                                    Fee Assessment
+                                                    Payment Assessment
                                                 </p>
-                                                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                                                    <div className="min-w-0">
-                                                        <p className="text-ink text-xs">
-                                                            Set the whole-number
-                                                            fee the resident must
-                                                            pay before payment is
-                                                            confirmed.
-                                                        </p>
-                                                        <p className="text-ink-muted mt-0.5 text-[11px]">
-                                                            Current assessed fee: ₱
-                                                            {requestDetails.fee}
-                                                        </p>
-                                                    </div>
-                                                    <div className="flex shrink-0 items-center gap-2">
-                                                        <span className="text-ink text-sm">₱</span>
-                                                        <input
-                                                            type="number"
-                                                            min="0"
-                                                            step="1"
-                                                            value={
-                                                                feeAssessmentDraft
-                                                            }
-                                                            onChange={(event) =>
-                                                                setFeeAssessmentDraft(
-                                                                    event.target
-                                                                        .value,
-                                                                )
-                                                            }
-                                                            className="border-line bg-surface text-ink-strong min-h-9 w-28 rounded-lg border px-2.5 text-sm"
-                                                        />
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                void saveFeeAssessment()
-                                                            }
-                                                            disabled={
-                                                                savingFeeAssessment ||
-                                                                actionLoading
-                                                            }
-                                                            className="bg-brand shadow-card hover:bg-brand-deep inline-flex min-h-9 shrink-0 items-center justify-center rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
-                                                        >
-                                                            {savingFeeAssessment
-                                                                ? 'Saving...'
-                                                                : 'Save Fee'}
-                                                        </button>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        )}
-
-                                        {/* WORKFLOW ACTIONS */}
-                                        <div className="border-brand/30 shadow-card rounded-lg border bg-[#f7f5ee] p-3.5">
-                                            <p className="text-brand mb-2 text-[10px] font-semibold tracking-wide uppercase">
-                                                Workflow Action
-                                            </p>
-
-                                            {requestDetails.status ===
-                                                'Pending' && (
-                                                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                                                    <p className="text-ink text-xs">
-                                                        This request is pending
-                                                        review. Start processing
-                                                        to review details and
-                                                        issue the certificate.
-                                                    </p>
+                                                <p className="text-ink-muted mb-3 text-[11px]">
+                                                    Current assessment:{' '}
+                                                    {formatClerkFee(
+                                                        requestDetails.fee,
+                                                        requestDetails.feeAssessmentState,
+                                                    )}
+                                                </p>
+                                                <div className="mb-3 flex flex-wrap gap-2">
                                                     <button
                                                         type="button"
                                                         onClick={() =>
-                                                            void handleStartProcessing()
+                                                            setFeeAssessmentMode(
+                                                                'paid',
+                                                            )
                                                         }
-                                                        disabled={actionLoading}
-                                                        className="bg-brand shadow-card hover:bg-brand-deep inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                                        className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                                                            feeAssessmentMode ===
+                                                            'paid'
+                                                                ? 'border-brand bg-brand text-white'
+                                                                : 'border-line bg-white text-ink'
+                                                        }`}
                                                     >
-                                                        {actionLoading
-                                                            ? 'Updating...'
-                                                            : 'Start Processing'}
+                                                        With Payment
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                            setFeeAssessmentMode(
+                                                                'free',
+                                                            )
+                                                        }
+                                                        className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                                                            feeAssessmentMode ===
+                                                            'free'
+                                                                ? 'border-brand bg-brand text-white'
+                                                                : 'border-line bg-white text-ink'
+                                                        }`}
+                                                    >
+                                                        Free of Charge
                                                     </button>
                                                 </div>
-                                            )}
-
-                                            {(requestDetails.status ===
-                                                'Processing' ||
-                                                requestDetails.status ===
-                                                    'Needs Action') &&
-                                                !requestDetails.issuance && (
-                                                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                                                        <p className="text-ink text-xs">
-                                                            Review certificate
-                                                            details below, then
-                                                            generate and issue
-                                                            the official
-                                                            certificate.
-                                                        </p>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                handleInitiateIssuance(
-                                                                    requestDetails,
-                                                                )
-                                                            }
-                                                            className="shadow-card inline-flex shrink-0 items-center justify-center rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
-                                                        >
-                                                            Issue Certificate
-                                                        </button>
-                                                    </div>
-                                                )}
-
-                                            {requestDetails.status ===
-                                                'For Payment' && (
                                                 <div className="space-y-3">
-                                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                                        <label className="text-ink text-[11px] font-medium">
+                                                    {feeAssessmentMode === '' ? (
+                                                        <p className="text-ink-muted text-[11px]">Select With Payment or Free of Charge to continue.</p>
+                                                    ) : feeAssessmentMode === 'paid' ? (
+                                                        <label className="text-ink block text-[11px] font-medium">
                                                             Amount to collect (₱)
                                                             <input
                                                                 type="number"
                                                                 min="0"
-                                                                step="0.01"
-                                                                value={paymentAmountDraft}
-                                                                disabled={actionLoading || waivePaymentDraft}
-                                                                onChange={(event) =>
-                                                                    setPaymentAmountDraft(event.target.value)
-                                                                }
-                                                                className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm disabled:opacity-60"
+                                                                step="1"
+                                                                value={feeAssessmentDraft}
+                                                                onChange={(event) => setFeeAssessmentDraft(event.target.value)}
+                                                                className="border-line bg-surface text-ink-strong mt-1 w-full rounded-lg border px-3 py-1.5 text-sm"
                                                             />
                                                         </label>
-                                                        <label className="text-ink text-[11px] font-medium">
-                                                            Official receipt number
+                                                    ) : (
+                                                        <label className="text-ink block text-[11px] font-medium">
+                                                            Basis for exemption
                                                             <input
                                                                 type="text"
-                                                                value={paymentOrDraft}
-                                                                disabled={actionLoading || waivePaymentDraft}
-                                                                onChange={(event) =>
-                                                                    setPaymentOrDraft(event.target.value)
-                                                                }
-                                                                placeholder="e.g. OR-2026-0001"
-                                                                className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm disabled:opacity-60"
+                                                                value={feeExemptionBasisDraft}
+                                                                onChange={(event) => setFeeExemptionBasisDraft(event.target.value)}
+                                                                placeholder="e.g. Indigent resident"
+                                                                className="border-line bg-surface text-ink-strong mt-1 w-full rounded-lg border px-3 py-1.5 text-sm"
                                                             />
                                                         </label>
-                                                    </div>
-                                                    <label className="text-ink flex items-center gap-2 text-xs">
-                                                        <input
-                                                            type="checkbox"
-                                                            checked={waivePaymentDraft}
-                                                            disabled={actionLoading}
-                                                            onChange={(event) => {
-                                                                setWaivePaymentDraft(event.target.checked);
-                                                                setPaymentAmountDraft(event.target.checked ? '0' : requestDetails.fee);
-                                                            }}
-                                                            className="border-line rounded"
-                                                        />
-                                                        Payment is waived
-                                                    </label>
-                                                    {waivePaymentDraft && (
+                                                    )}
+                                                    {requestDetails.feeAssessmentState ? (
                                                         <label className="text-ink block text-[11px] font-medium">
-                                                            Waiver reason
-                                                            <textarea
-                                                                rows={2}
-                                                                value={waiveReasonDraft}
-                                                                disabled={actionLoading}
-                                                                onChange={(event) =>
-                                                                    setWaiveReasonDraft(event.target.value)
-                                                                }
-                                                                className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm"
+                                                            Reason for change (if updating assessment)
+                                                            <input
+                                                                type="text"
+                                                                value={feeAssessmentReasonDraft}
+                                                                onChange={(event) => setFeeAssessmentReasonDraft(event.target.value)}
+                                                                className="border-line bg-surface text-ink-strong mt-1 w-full rounded-lg border px-3 py-1.5 text-sm"
                                                             />
                                                         </label>
-                                                    )}
-                                                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                                                        <div>
-                                                            <p className="text-ink-strong text-xs font-medium">
-                                                                Fee Due: ₱
-                                                                {requestDetails.fee}
-                                                            </p>
-                                                            <p className="text-ink-muted text-[11px]">
-                                                                Confirming payment records a verified collection in the financial ledger and advances the request to Ready for Claim.
-                                                            </p>
-                                                        </div>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                void handleConfirmPayment()
-                                                            }
-                                                            disabled={
-                                                                actionLoading ||
-                                                                (!waivePaymentDraft &&
-                                                                    (!paymentOrDraft.trim() ||
-                                                                        paymentAmountDraft.trim() === ''))
-                                                            }
-                                                            className="bg-brand shadow-card hover:bg-brand inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
-                                                        >
-                                                            {actionLoading
-                                                                ? 'Confirming...'
-                                                                : 'Confirm Payment Received'}
-                                                        </button>
-                                                    </div>
+                                                    ) : null}
                                                 </div>
-                                            )}
+                                            </div>
+                                        )}
 
-                                            {requestDetails.status ===
-                                                'Ready for Claim' && (
-                                                <div className="space-y-2">
-                                                    <p className="text-ink text-xs">
-                                                        Certificate has been
-                                                        issued and is ready for
-                                                        physical release to
-                                                        resident.
+                                        {requestDetails.feeAssessmentState && (
+                                            <div className="bg-canvas rounded-lg border border-[#c2cbd4] px-3 py-2 text-[11px] text-[#6e747c]">
+                                                <p>
+                                                    Assessment:{' '}
+                                                    {requestDetails.feeAssessmentState ===
+                                                    'free'
+                                                        ? 'Free of Charge'
+                                                        : 'With Payment'}
+                                                </p>
+                                                {requestDetails.feeAssessedAt && (
+                                                    <p>
+                                                        Assessed on{' '}
+                                                        {
+                                                            requestDetails.feeAssessedAt
+                                                        }
                                                     </p>
-                                                    {!showReleaseConfirm ? (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                setShowReleaseConfirm(
-                                                                    true,
-                                                                )
-                                                            }
-                                                            className="bg-brand shadow-card hover:bg-brand-deep inline-flex items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white"
-                                                        >
-                                                            Confirm Physical
-                                                            Handover (Release)
-                                                        </button>
-                                                    ) : (
-                                                        <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5">
-                                                            <p className="text-xs font-medium text-amber-900">
-                                                                Confirm that the
-                                                                physical
-                                                                certificate was
-                                                                handed over to
-                                                                the resident?
-                                                            </p>
-                                                            <div className="flex gap-2">
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() =>
-                                                                        void handleConfirmRelease()
-                                                                    }
-                                                                    disabled={
-                                                                        actionLoading
-                                                                    }
-                                                                    className="bg-brand hover:bg-brand rounded px-3 py-1 text-xs font-semibold text-white disabled:opacity-60"
-                                                                >
-                                                                    {actionLoading
-                                                                        ? 'Releasing...'
-                                                                        : 'Yes, Confirm Handover'}
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() =>
-                                                                        setShowReleaseConfirm(
-                                                                            false,
-                                                                        )
-                                                                    }
-                                                                    className="border-line text-ink hover:bg-canvas rounded border bg-white px-3 py-1 text-xs font-medium"
-                                                                >
-                                                                    Cancel
-                                                                </button>
-                                                            </div>
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            )}
+                                                )}
+                                                {requestDetails.feeExemptionBasis && (
+                                                    <p>
+                                                        Basis:{' '}
+                                                        {
+                                                            requestDetails.feeExemptionBasis
+                                                        }
+                                                    </p>
+                                                )}
+                                            </div>
+                                        )}
 
-                                            {requestDetails.status ===
-                                                'Released' && (
-                                                <p className="text-brand-deep text-xs font-medium">
-                                                    Certificate released and
-                                                    handed over to resident.
-                                                    Lifecycle is complete.
+                                        {requestDetails.status === 'For Payment' && !requestDetails.payment_confirmed_at && !requestDetails.collection && (
+                                            <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+                                                <p className="text-xs text-amber-900">Unpaid draft saved for payment. You can reopen it to correct details before actual payment.</p>
+                                                <button type="button" onClick={() => void handleReopenDraft()} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100">Reopen Draft</button>
+                                            </div>
+                                        )}
+
+                                        {requestDetails.canRequestPayment && (
+                                            <div className="border-brand/30 shadow-card flex flex-col gap-2 rounded-lg border bg-[#f7f5ee] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                                                <p className="text-ink text-xs">
+                                                    Fee assessment is complete.
+                                                    Send this request to the
+                                                    resident for payment.
                                                 </p>
-                                            )}
-
-                                            {requestDetails.status ===
-                                                'Rejected' && (
-                                                <p className="text-xs font-medium text-red-800">
-                                                    This certificate request was
-                                                    rejected.
-                                                </p>
-                                            )}
-                                        </div>
-
-                                        <div className="bg-surface rounded-lg border border-[#c2cbd4] p-3">
-                                            <p className="mb-2 text-[10px] font-semibold tracking-wide text-[#6e747c] uppercase">
-                                                Processing Status
-                                            </p>
-                                            <div className="space-y-2">
-                                                <select
-                                                    aria-label="Certificate request status"
-                                                    value={statusDraft}
-                                                    onChange={(event) =>
-                                                        setStatusDraft(
-                                                            event.target.value,
-                                                        )
-                                                    }
-                                                    className="focus:border-brand w-full rounded-lg border border-[#c2cbd4] bg-white px-3 py-2 text-sm outline-none"
-                                                >
-                                                    {requestDetails.allowed_statuses.map(
-                                                        (status) => (
-                                                            <option
-                                                                key={status}
-                                                                value={status}
-                                                            >
-                                                                {status}
-                                                            </option>
-                                                        ),
-                                                    )}
-                                                </select>
-                                                <textarea
-                                                    rows={2}
-                                                    aria-label="Note shown to the resident"
-                                                    value={adminNoteDraft}
-                                                    onChange={(event) =>
-                                                        setAdminNoteDraft(
-                                                            event.target.value,
-                                                        )
-                                                    }
-                                                    placeholder={
-                                                        statusDraft ===
-                                                        'Rejected'
-                                                            ? 'Reason for rejection (required)'
-                                                            : 'Optional note shown to the resident'
-                                                    }
-                                                    className="focus:border-brand w-full rounded-lg border border-[#c2cbd4] bg-white px-3 py-2 text-sm outline-none"
-                                                />
                                                 <button
                                                     type="button"
                                                     onClick={() =>
-                                                        void saveRequestStatus()
+                                                        void handleRequestPayment()
                                                     }
-                                                    disabled={
-                                                        savingStatus ||
-                                                        statusDraft === ''
-                                                    }
-                                                    className="bg-brand hover:bg-brand-deep rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                                    disabled={requestPaymentLoading}
+                                                    className="bg-brand shadow-card hover:bg-brand-deep inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
                                                 >
-                                                    {savingStatus
-                                                        ? 'Saving...'
-                                                        : 'Save Status'}
+                                                    {requestPaymentLoading
+                                                        ? 'Sending...'
+                                                        : 'Request Payment'}
                                                 </button>
                                             </div>
-                                        </div>
+                                        )}
+
+                                        {(requestDetails.status === 'For Payment' && requestDetails.canConfirmPayment) && (
+                                            <div className="border-brand/30 shadow-card rounded-lg border bg-[#f7f5ee] p-3.5 space-y-3">
+                                                <p className="text-brand text-[10px] font-semibold tracking-wide uppercase">Payment Confirmation</p>
+                                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                                    <label className="text-ink text-[11px] font-medium">
+                                                        Amount to collect (₱)
+                                                        <input type="number" min="0" step="0.01" value={paymentAmountDraft} disabled={actionLoading || waivePaymentDraft} onChange={(e) => setPaymentAmountDraft(e.target.value)} className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm disabled:opacity-60" />
+                                                    </label>
+                                                    <label className="text-ink text-[11px] font-medium">
+                                                        Official receipt number
+                                                        <input type="text" value={paymentOrDraft} disabled={actionLoading || waivePaymentDraft} onChange={(e) => setPaymentOrDraft(e.target.value)} placeholder="e.g. OR-2026-0001" className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm disabled:opacity-60" />
+                                                    </label>
+                                                </div>
+                                                <p className="text-ink-muted text-[11px]">Date: Recorded automatically on confirmation</p>
+                                                <label className="text-ink flex items-center gap-2 text-xs">
+                                                    <input type="checkbox" checked={waivePaymentDraft} disabled={actionLoading} onChange={(e) => { setWaivePaymentDraft(e.target.checked); setPaymentAmountDraft(e.target.checked ? '0' : requestDetails.fee); }} className="border-line rounded" />
+                                                    Payment is waived
+                                                </label>
+                                                {waivePaymentDraft && (
+                                                    <label className="text-ink block text-[11px] font-medium">
+                                                        Waiver reason
+                                                        <textarea rows={2} value={waiveReasonDraft} disabled={actionLoading} onChange={(e) => setWaiveReasonDraft(e.target.value)} className="border-line text-ink mt-1 w-full rounded-lg border bg-white px-3 py-1.5 text-sm" />
+                                                    </label>
+                                                )}
+                                                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                                    <div>
+                                                        <p className="text-ink-strong text-xs font-medium">Fee Due: {formatClerkFee(requestDetails.fee, requestDetails.feeAssessmentState)}</p>
+                                                        <p className="text-ink-muted text-[11px]">Confirming payment records a verified collection in the financial ledger and advances the request to Processing.</p>
+                                                    </div>
+                                                    <button type="button" onClick={() => void handleConfirmPayment()} disabled={actionLoading || (!waivePaymentDraft && (!paymentOrDraft.trim() || paymentAmountDraft.trim() === ''))} className="bg-brand shadow-card hover:bg-brand-deep inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60">
+                                                        {actionLoading ? 'Confirming...' : 'Confirm Payment Received'}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {requestDetails.status === 'For Payment' && !requestDetails.canConfirmPayment && (
+                                            <p className="text-ink-muted text-xs">Payment has been requested from the resident. Awaiting collection details to confirm payment.</p>
+                                        )}
+
+                                        {requestDetails.status === 'Ready for Claim' && (
+                                            <div className="border-brand/30 shadow-card rounded-lg border bg-[#f7f5ee] p-3.5 space-y-2">
+                                                <p className="text-brand text-[10px] font-semibold tracking-wide uppercase">Release</p>
+                                                <p className="text-ink text-xs">Certificate has been issued and is ready for physical release to resident.</p>
+                                                {!showReleaseConfirm ? (
+                                                    <button type="button" onClick={() => setShowReleaseConfirm(true)} className="bg-brand shadow-card hover:bg-brand-deep inline-flex items-center justify-center rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white">Confirm Physical Handover (Release)</button>
+                                                ) : (
+                                                    <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5">
+                                                        <p className="text-xs font-medium text-amber-900">Confirm that the physical certificate was handed over to the resident?</p>
+                                                        <div className="flex gap-2">
+                                                            <button type="button" onClick={() => void handleConfirmRelease()} disabled={actionLoading} className="bg-brand hover:bg-brand rounded px-3 py-1 text-xs font-semibold text-white disabled:opacity-60">{actionLoading ? 'Releasing...' : 'Yes, Confirm Handover'}</button>
+                                                            <button type="button" onClick={() => setShowReleaseConfirm(false)} className="border-line text-ink hover:bg-canvas rounded border bg-white px-3 py-1 text-xs font-medium">Cancel</button>
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
+
+                                        {requestDetails.status === 'Released' && <p className="text-brand-deep text-xs font-medium">Certificate released and handed over to resident. Lifecycle is complete.</p>}
+                                        {requestDetails.status === 'Rejected' && <p className="text-xs font-medium text-red-800">This certificate request was rejected.</p>}
+                                        {requestDetails.status === 'Cancelled' && <p className="text-ink-muted text-xs font-medium">This request was cancelled by the resident. It remains in All Records for history and audit.</p>}
 
                                         {requestDetails.details_fields.length >
                                         0 ? (
@@ -6867,8 +7341,129 @@ function Dashboard({
                                                 </p>
                                             </div>
                                         )}
+
+                                        <StatusHistoryTimeline
+                                            history={requestDetails.status_history}
+                                            internal
+                                        />
                                     </div>
                                 ) : null}
+                            </div>
+                            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#c2cbd4] bg-white px-5 py-3">
+                                <div>
+                                    {requestDetails && requestDetails.status === 'Pending' && (requestDetails.allowed_statuses?.includes('Rejected')) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => { setRejectReasonDraft(''); setRequestActionError(null); setRejectPopupOpen(true); }}
+                                            disabled={actionLoading || rejecting}
+                                            className="rounded-lg border border-red-300 bg-white px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
+                                        >
+                                            Reject Request
+                                        </button>
+                                    )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={closeRequestDetails}
+                                        className="rounded-lg border border-[#c2cbd4] bg-white px-4 py-2 text-sm font-medium text-ink hover:bg-surface"
+                                    >
+                                        Close
+                                    </button>
+                                    {requestDetails?.status === 'Processing' && !requestDetails.issuance && requestDetails.template_available && (
+                                        <button
+                                            type="button"
+                                            onClick={() => handleInitiateIssuance(requestDetails)}
+                                            disabled={actionLoading || savingFeeAssessment || rejecting}
+                                            className="bg-brand hover:bg-brand-deep rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                        >
+                                            Continue Processing
+                                        </button>
+                                    )}
+                                    {requestDetails?.status === 'For Payment' && !requestDetails.issuance && requestDetails.template_available && (
+                                        <button
+                                            type="button"
+                                            onClick={() => handleInitiateIssuance(requestDetails)}
+                                            disabled={actionLoading || savingFeeAssessment || rejecting}
+                                            className="bg-brand hover:bg-brand-deep rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                        >
+                                            Confirm Payment &amp; Issue
+                                        </button>
+                                    )}
+                                    {requestDetails?.status === 'Ready for Claim' && requestDetails.issuance?.id && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void openIssuanceDetails(requestDetails.issuance!.id)}
+                                            className="rounded-lg border border-[#c2cbd4] bg-white px-4 py-2 text-sm font-medium text-ink hover:bg-surface"
+                                        >
+                                            View Certificate
+                                        </button>
+                                    )}
+                                    {requestDetails?.status === 'Released' && requestDetails.issuance?.id && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void openIssuanceDetails(requestDetails.issuance!.id)}
+                                            className="rounded-lg border border-[#c2cbd4] bg-white px-4 py-2 text-sm font-medium text-ink hover:bg-surface"
+                                        >
+                                            View / Reprint
+                                        </button>
+                                    )}
+                                    {requestDetails && (requestDetails.status === 'Pending' || (requestDetails.canIssue && !requestDetails.issuance && requestDetails.status !== 'Processing' && requestDetails.status !== 'For Payment')) && requestDetails.template_available && (
+                                        <button
+                                            type="button"
+                                            onClick={async () => {
+                                                let latest: RequestDetails | null = requestDetails;
+                                                if (latest.fee_assessment_allowed && !latest.feeAssessmentState) {
+                                                    if (feeAssessmentMode === '') { setRequestActionError('Select With Payment or Free of Charge before processing.'); return; }
+                                                    latest = await saveFeeAssessment();
+                                                    if (!latest) return;
+                                                }
+                                                if (latest.canIssue && !latest.issuance) {
+                                                    handleInitiateIssuance(latest);
+                                                    return;
+                                                }
+                                                if (latest.status === 'Pending') {
+                                                    await handleStartProcessing(latest);
+                                                }
+                                            }}
+                                            disabled={actionLoading || savingFeeAssessment || rejecting || (requestDetails.fee_assessment_allowed && !requestDetails.feeAssessmentState && feeAssessmentMode === '')}
+                                            className="bg-brand hover:bg-brand-deep rounded-lg px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                        >
+                                            {actionLoading || savingFeeAssessment ? 'Processing...' : 'Process Certificate'}
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {rejectPopupOpen && requestDetails && (
+                    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-labelledby="reject-request-title">
+                        <div className="w-full max-w-md rounded-xl bg-white shadow-xl">
+                            <div className="border-b border-[#c2cbd4] px-5 py-4">
+                                <h3 id="reject-request-title" className="text-base font-semibold text-ink-strong">Reject Certificate Request</h3>
+                                <p className="mt-1 text-xs text-ink-muted">Provide a clear reason. This will be recorded in status history and visible to the resident.</p>
+                            </div>
+                            <div className="px-5 py-4 space-y-3">
+                                <label className="block text-xs font-medium text-ink">
+                                    Rejection reason <span className="text-red-600">*</span>
+                                    <textarea
+                                        rows={3}
+                                        value={rejectReasonDraft}
+                                        onChange={(e) => setRejectReasonDraft(e.target.value)}
+                                        disabled={rejecting}
+                                        className="mt-1 w-full rounded-lg border border-[#c2cbd4] px-3 py-2 text-sm outline-none focus:border-brand"
+                                        placeholder="Enter the reason for rejection"
+                                    />
+                                </label>
+                                {requestActionError && <p className="text-xs text-red-700">{requestActionError}</p>}
+                            </div>
+                            <div className="flex justify-end gap-2 border-t border-[#c2cbd4] px-5 py-3">
+                                <button type="button" onClick={() => { if (!rejecting) setRejectPopupOpen(false); }} className="rounded-lg border border-[#c2cbd4] bg-white px-4 py-2 text-sm font-medium text-ink hover:bg-surface disabled:opacity-60" disabled={rejecting}>Cancel</button>
+                                <button type="button" onClick={() => void handleRejectRequest()} disabled={rejecting || rejectReasonDraft.trim() === ''} className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60">
+                                    {rejecting ? 'Rejecting...' : 'Confirm Rejection'}
+                                </button>
                             </div>
                         </div>
                     </div>

@@ -353,6 +353,16 @@ class ClerkCertificateRequestTest extends TestCase
             'certificate',
             'resident',
             'status',
+            'fee_assessment_state',
+            'payment',
+            'feeAssessmentState',
+            'feeAssessedAt',
+            'feeExemptionBasis',
+            'fee_assessment_allowed',
+            'canAssessFee',
+            'canRequestPayment',
+            'canConfirmPayment',
+            'canIssue',
             'submitted_at',
         ], array_keys($row));
 

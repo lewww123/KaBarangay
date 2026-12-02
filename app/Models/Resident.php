@@ -8,9 +8,16 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Schema;
 
 class Resident extends Model
 {
+    public function scopeOfficialPopulation(Builder $query): void
+    {
+        $query->where('status', 'active');
+    }
+
     /**
      * Residents whose account has been approved through a registration review.
      */
@@ -32,7 +39,7 @@ class Resident extends Model
     protected static function booted(): void
     {
         static::updating(function (self $resident): void {
-            if ($resident->isDirty('mobile') && \Illuminate\Support\Facades\Schema::hasColumn('residents', 'mobile_verified_at')) {
+            if ($resident->isDirty('mobile') && Schema::hasColumn('residents', 'mobile_verified_at')) {
                 $resident->setAttribute('mobile_verified_at', null);
             }
         });
@@ -45,6 +52,8 @@ class Resident extends Model
         'purok_id',
         'household_id',
         'household_relationship',
+        'family_id',
+        'family_relationship',
         'resident_number',
         'source',
         'created_by',
@@ -124,6 +133,21 @@ class Resident extends Model
     public function household(): BelongsTo
     {
         return $this->belongsTo(Household::class);
+    }
+
+    public function family(): BelongsTo
+    {
+        return $this->belongsTo(Family::class);
+    }
+
+    public function familyMemberships(): HasMany
+    {
+        return $this->hasMany(FamilyMembership::class);
+    }
+
+    public function householdMemberships(): HasMany
+    {
+        return $this->hasMany(HouseholdMembership::class);
     }
 
     /*
@@ -214,6 +238,34 @@ class Resident extends Model
         ])
             ->filter()
             ->implode(' ');
+    }
+
+    public function ageLabel(): string
+    {
+        if (! $this->birthdate) {
+            return '';
+        }
+
+        $birthdate = Carbon::parse($this->birthdate)->startOfDay();
+        $today = now()->startOfDay();
+
+        if ($birthdate->isAfter($today)) {
+            return '';
+        }
+
+        $years = $birthdate->diffInYears($today);
+        if ($years > 0) {
+            return $years.' '.($years === 1 ? 'year' : 'years').' old';
+        }
+
+        $months = $birthdate->diffInMonths($today);
+        if ($months > 0) {
+            return $months.' '.($months === 1 ? 'month' : 'months').' old';
+        }
+
+        $days = $birthdate->diffInDays($today);
+
+        return $days.' '.($days === 1 ? 'day' : 'days').' old';
     }
 
     /*

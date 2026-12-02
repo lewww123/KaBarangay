@@ -2,23 +2,21 @@ name: database-backup
 
 # Nightly encrypted backup of the Supabase PostgreSQL database to Cloudflare R2.
 #
-# STATUS: TESTING MODE. `workflow_dispatch` is the only active trigger.
-# The nightly schedule below stays commented out until a manual run has been
-# verified end to end AND the owner has confirmed a successful decrypt/restore
-# into a throwaway database. See the "Activation checklist" comment at the bottom.
+# `workflow_dispatch` and the nightly schedule are active. Manual runs keep
+# retention skipped by default; scheduled runs do not perform deletion until
+# retention deletion is explicitly approved.
 
 on:
   workflow_dispatch:
     inputs:
       skip_retention:
-        description: Skip the 30-day retention cleanup for this run
+        description: Skip the 30-day retention cleanup for this manual run (recommended)
         type: boolean
-        default: false
+        default: true
 
-  # ENABLE ONLY AFTER RESTORE VERIFICATION IS APPROVED.
   # 18:00 Asia/Manila (UTC+8, no DST) == 10:00 UTC.
-  # schedule:
-  #   - cron: '0 10 * * *'
+  schedule:
+    - cron: '0 10 * * *'
 
 # Nothing in this workflow touches the repository or the GitHub API.
 permissions: {}
@@ -354,6 +352,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          sanitize() { sed -E 's#://[^@/[:space:]]+@#://***@#g; s#[Pp]assword=[^[:space:]]+#[Pp]assword=***#g'; }
 
           stamp="$(date -u +%Y%m%dT%H%M%SZ)"
           object_key="${BACKUP_PREFIX}kabarangay-${stamp}-r${GITHUB_RUN_ID}.dump.age"
@@ -369,16 +368,20 @@ jobs:
           echo "==> pg_dump (custom format, gzip level 6)"
           # --no-owner/--no-privileges keep the archive restorable into a database
           # where the original Supabase roles do not exist.
+          dump_err="$WORKDIR/pg_dump.err"
           if ! "$PG_BIN/pg_dump" \
                  --dbname="$SUPABASE_DB_URL" \
                  --format=custom \
                  --compress=gzip:6 \
                  --no-owner \
                  --no-privileges \
-                 --file="$dump_file"; then
+                 --file="$dump_file" 2>"$dump_err"; then
             echo "::error::pg_dump failed. No backup was produced and nothing was uploaded."
+            sanitize < "$dump_err"
+            rm -f "$dump_err"
             exit 1
           fi
+          rm -f "$dump_err"
 
           echo "==> Verifying dump integrity before encryption"
           if [ ! -s "$dump_file" ]; then
@@ -386,10 +389,14 @@ jobs:
             exit 1
           fi
           # A readable table of contents proves the archive is well formed and complete.
-          if ! "$PG_BIN/pg_restore" --list "$dump_file" > "$WORKDIR/toc.txt"; then
+          restore_err="$WORKDIR/pg_restore.err"
+          if ! "$PG_BIN/pg_restore" --list "$dump_file" > "$WORKDIR/toc.txt" 2>"$restore_err"; then
             echo "::error::pg_restore --list could not read the archive; treating the dump as corrupt."
+            sanitize < "$restore_err"
+            rm -f "$restore_err"
             exit 1
           fi
+          rm -f "$restore_err"
           toc_entries="$(grep -cE '^[0-9]+;' "$WORKDIR/toc.txt" || true)"
           if [ "${toc_entries:-0}" -lt 1 ]; then
             echo "::error::Archive table of contents is empty."
@@ -455,6 +462,7 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
+          sanitize() { sed -E 's#://[^@/[:space:]]+@#://***@#g; s#[Pp]assword=[^[:space:]]+#[Pp]assword=***#g'; }
 
           if ! command -v aws >/dev/null 2>&1; then
             echo "::error::AWS CLI is not available on the runner."
@@ -462,16 +470,30 @@ jobs:
           fi
 
           echo "==> Uploading ${OBJECT_KEY} to the R2 bucket"
-          aws s3 cp "$AGE_FILE" "s3://${R2_BUCKET}/${OBJECT_KEY}" \
+          upload_err="$WORKDIR/upload.err"
+          if ! aws s3 cp "$AGE_FILE" "s3://${R2_BUCKET}/${OBJECT_KEY}" \
             --endpoint-url "$R2_ENDPOINT" \
             --only-show-errors \
-            --metadata "sha256=${AGE_SHA256_LOCAL}"
+            --metadata "sha256=${AGE_SHA256_LOCAL}" 2>"$upload_err"; then
+            echo "::error::Encrypted upload failed."
+            sanitize < "$upload_err"
+            rm -f "$upload_err"
+            exit 1
+          fi
+          rm -f "$upload_err"
 
           echo "==> Verifying the uploaded object"
-          head_json="$(aws s3api head-object \
+          head_err="$WORKDIR/head.err"
+          if ! head_json="$(aws s3api head-object \
             --bucket "$R2_BUCKET" \
             --key "$OBJECT_KEY" \
-            --endpoint-url "$R2_ENDPOINT")"
+            --endpoint-url "$R2_ENDPOINT" 2>"$head_err")"; then
+            echo "::error::Uploaded object verification failed."
+            sanitize < "$head_err"
+            rm -f "$head_err"
+            exit 1
+          fi
+          rm -f "$head_err"
 
           remote_size="$(printf '%s' "$head_json" | jq -r '.ContentLength // 0')"
           if [ "$remote_size" -le 0 ]; then
@@ -485,12 +507,37 @@ jobs:
 
           # S3 lowercases user metadata keys; compare case-insensitively.
           remote_sha="$(printf '%s' "$head_json" | jq -r '(.metadata // .Metadata // {}) | to_entries | map(select(.key|ascii_downcase=="sha256")) | .[0].value // empty')"
-          if [ -n "$remote_sha" ] && [ "${remote_sha,,}" != "${AGE_SHA256_LOCAL,,}" ]; then
+          if [ -z "$remote_sha" ]; then
+            echo "::error::Uploaded object is missing sha256 metadata; cannot verify encrypted upload integrity."
+            exit 1
+          fi
+          if [ "${remote_sha,,}" != "${AGE_SHA256_LOCAL,,}" ]; then
             echo "::error::Stored sha256 metadata does not match the local ciphertext."
             exit 1
           fi
 
-          echo "ok: object exists, ${remote_size} bytes, integrity confirmed"
+          echo "==> Verifying encrypted object contents"
+          verify_file="$WORKDIR/${OBJECT_KEY##*/}.verify.age"
+          verify_err="$WORKDIR/download.err"
+          if ! aws s3 cp "s3://${R2_BUCKET}/${OBJECT_KEY}" "$verify_file" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --only-show-errors 2>"$verify_err"; then
+            echo "::error::Encrypted backup readback failed."
+            sanitize < "$verify_err"
+            rm -f "$verify_err"
+            exit 1
+          fi
+          rm -f "$verify_err"
+
+          verify_size="$(stat -c %s "$verify_file")"
+          verify_sha="$(sha256sum "$verify_file" | cut -d' ' -f1)"
+          shred -u --zero "$verify_file" 2>/dev/null || rm -f "$verify_file"
+          if [ "$verify_size" != "$AGE_SIZE_LOCAL" ] || [ "${verify_sha,,}" != "${AGE_SHA256_LOCAL,,}" ]; then
+            echo "::error::Readback integrity mismatch. local_size=${AGE_SIZE_LOCAL} remote_size=${verify_size} local_sha=${AGE_SHA256_LOCAL} remote_sha=${verify_sha}"
+            exit 1
+          fi
+
+          echo "ok: object exists, ${remote_size} bytes, size and sha256 readback confirmed"
 
       - name: Destroy local ciphertext
         shell: bash
@@ -509,11 +556,11 @@ jobs:
             echo "removed: working directory"
           fi
 
-      - name: Apply 30-day retention
+      - name: Apply 30-day retention (manual opt-in)
         shell: bash
-        # Only runs when a backup actually landed, so a failed dump can never
-        # shrink the set of available restore points.
-        if: steps.upload.outcome == 'success' && !inputs.skip_retention
+        # Only runs on a successful manual run that explicitly opted in, so
+        # scheduled backups and failed dumps cannot shrink restore points.
+        if: steps.upload.outcome == 'success' && github.event_name == 'workflow_dispatch' && !inputs.skip_retention
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -521,6 +568,7 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
+          sanitize() { sed -E 's#://[^@/[:space:]]+@#://***@#g; s#[Pp]assword=[^[:space:]]+#[Pp]assword=***#g'; }
 
           if ! command -v jq >/dev/null 2>&1; then
             echo "::error::jq is required for retention filtering."
@@ -530,10 +578,17 @@ jobs:
           cutoff_epoch="$(date -u -d "-${RETENTION_DAYS} days" +%s)"
           echo "cutoff: $(date -u -d "@$cutoff_epoch" +%Y-%m-%dT%H:%M:%SZ) (objects older than ${RETENTION_DAYS} days)"
 
-          listing="$(aws s3api list-objects-v2 \
+          list_err="$RUNNER_TEMP/retention-list.err"
+          if ! listing="$(aws s3api list-objects-v2 \
             --bucket "$R2_BUCKET" \
             --prefix "$BACKUP_PREFIX" \
-            --endpoint-url "$R2_ENDPOINT")"
+            --endpoint-url "$R2_ENDPOINT" 2>"$list_err")"; then
+            echo "::error::Retention listing failed."
+            sanitize < "$list_err"
+            rm -f "$list_err"
+            exit 1
+          fi
+          rm -f "$list_err"
 
           if [ "$(printf '%s' "$listing" | jq -r '.IsTruncated // false')" = "true" ]; then
             echo "::warning::Object listing is truncated; retention only considered the first page."
@@ -579,16 +634,20 @@ jobs:
             > "$payload"
 
           delete_response="$RUNNER_TEMP/retention-delete-response.json"
+          delete_err="$RUNNER_TEMP/retention-delete.err"
           if ! aws s3api delete-objects \
             --bucket "$R2_BUCKET" \
             --endpoint-url "$R2_ENDPOINT" \
             --delete "file://$payload" \
-            > "$delete_response"; then
+            > "$delete_response" 2>"$delete_err"; then
             shred -u "$payload" 2>/dev/null || rm -f "$payload"
             rm -f "$delete_response"
             echo "::error::DeleteObjects request failed; expired backups were not removed."
+            sanitize < "$delete_err"
+            rm -f "$delete_err"
             exit 1
           fi
+          rm -f "$delete_err"
           shred -u "$payload" 2>/dev/null || rm -f "$payload"
 
           jq -r '.Deleted[]?.Key | "deleted: \(.)"' "$delete_response"
@@ -614,24 +673,31 @@ jobs:
           SKIP_RETENTION: ${{ inputs.skip_retention }}
         run: |
           set -uo pipefail
+          retention_state="inactive (schedule; retention deletion not approved)"
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            if [ "${SKIP_RETENTION:-}" = "true" ]; then
+              retention_state="skipped (manual input)"
+            else
+              retention_state="eligible (manual opt-in)"
+            fi
+          fi
           {
             echo "### Database backup"
             echo ""
             echo "- Object key: \`${OBJECT_KEY:-<not created>}\`"
             echo "- Prefix: \`${BACKUP_PREFIX}\`"
-            echo "- Retention: ${RETENTION_DAYS} days (skipped: ${SKIP_RETENTION:-false})"
+            echo "- Retention: ${RETENTION_DAYS} days (${retention_state})"
             echo "- Plaintext dump destroyed before upload: yes"
             echo "- Uploaded artefact: age-encrypted only"
           } >> "$GITHUB_STEP_SUMMARY"
 
 # ---------------------------------------------------------------------------
-# Activation checklist — do NOT uncomment the schedule until all are true:
+# Manual verification checklist — complete before approving automatic retention deletion:
 #   1. A workflow_dispatch run completed green, including the post-upload
-#      existence + size + sha256 verification.
+#      existence, size, sha256 metadata and readback content hash verification.
 #   2. The owner downloaded the object, decrypted it with the offline age
 #      identity, and confirmed `pg_restore --list` succeeds.
 #   3. The owner restored it into a THROWAWAY PostgreSQL instance (never
 #      production) and sanity-checked schema + row counts.
 #   4. The age identity is stored offline and the runner never sees it.
-# Then change `on:` to include the schedule block above.
 # ---------------------------------------------------------------------------

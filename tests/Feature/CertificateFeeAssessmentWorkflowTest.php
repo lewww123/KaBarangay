@@ -6,9 +6,11 @@ use App\Models\Barangay;
 use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
 use App\Models\Collection;
 use App\Models\Purok;
 use App\Models\Resident;
+use App\Models\ResidentInboxNotification;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -242,14 +244,14 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
             ])
             ->assertOk();
 
-        $request->refresh()->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $request->refresh();
+        $this->requestPayment($request, $clerk);
 
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
             ->assertOk()
             ->assertJson([
-                'status' => 'Ready for Claim',
+                'status' => 'Processing',
                 'collection' => ['amount' => '75.00'],
             ]);
 
@@ -260,16 +262,53 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
         $this->assertSame('75.00', $request->fee);
     }
 
-    public function test_payment_confirmation_rejects_a_mismatched_issuance_fee_snapshot(): void
+    public function test_payment_confirmation_uses_the_automatic_confirmation_date_for_or_date(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest('FEE-007', ['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk, 90);
+        $request = $this->createRequest('FEE-006-OR-DATE');
 
         $this->actingAs($clerk)
-            ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+        $this->requestPayment($request, $clerk);
+
+        $this->actingAs($clerk)
+            ->postJson($this->confirmPaymentUrl($request), [
+                ...$this->paymentPayload($request),
+                'receipt_date' => '1999-01-01',
+            ])
+            ->assertOk();
+
+        $collection = Collection::where('certificate_request_id', $request->id)->firstOrFail();
+
+        $this->assertSame(now()->toDateString(), $collection->collection_date->toDateString());
+    }
+
+    public function test_payment_confirmation_rejects_an_amount_that_differs_from_the_assessed_fee(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest('FEE-007');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+        $this->requestPayment($request, $clerk);
+
+        $this->actingAs($clerk)
+            ->postJson($this->confirmPaymentUrl($request), [
+                ...$this->paymentPayload($request),
+                'amount' => '80',
+            ])
             ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
+            ->assertJsonValidationErrors('amount');
 
         $this->assertSame(0, Collection::where('certificate_request_id', $request->id)->count());
     }
@@ -277,12 +316,20 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
     public function test_payment_confirmation_revalidates_a_concurrently_changed_status(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest('FEE-008', ['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $request = $this->createRequest('FEE-008');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+        $this->requestPayment($request, $clerk);
 
         $stopMutation = $this->mutateRequestOnFirstSelect($request->id, [
-            'status' => 'Ready for Claim',
-            'ready_for_claim_at' => now(),
+            'status' => 'Processing',
+            'processing_at' => now(),
         ]);
 
         try {
@@ -321,8 +368,8 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
             ])
             ->assertOk();
 
-        $request->refresh()->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $request->refresh();
+        $this->requestPayment($request, $clerk);
 
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), [
@@ -333,7 +380,7 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
             ])
             ->assertOk()
             ->assertJson([
-                'status' => 'Ready for Claim',
+                'status' => 'Processing',
                 'collection' => ['amount' => '0.00', 'is_waived' => true],
             ]);
 
@@ -380,7 +427,7 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
 
         $residentSource = file_get_contents(resource_path('js/pages/Resident/Certificates.tsx'));
         $this->assertSourceContainsString('Assessed Fee', $residentSource);
-        $this->assertSourceContainsString('getStatusMessage(status, fee)', $residentSource);
+        $this->assertSourceContainsString('getStatusMessage(status, fee, feeAssessmentState)', $residentSource);
         $this->assertSourceContainsString('formatAssessedFee', $residentSource);
 
         $clerkSource = file_get_contents(resource_path('js/pages/Clerk/Certificates.tsx'));
@@ -391,6 +438,261 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
         $this->assertSourceContainsString('setFeeAssessmentDraft(normalizeFeeDraft(response.data.fee))', $clerkSource);
         $this->assertSourceContainsString('certificateFees[type]', $clerkSource);
         $this->assertStringNotContainsString('CERTIFICATE_FEES', $clerkSource);
+    }
+
+    public function test_assessment_states_and_safe_notifications_are_recorded_for_paid_and_free_requests(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $paid = $this->createRequest('FEE-STATE-PAID');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($paid), [
+                ...$this->assessmentPayload($paid, '75'),
+                'fee_exemption_basis' => null,
+            ])
+            ->assertOk()
+            ->assertJson(['fee_assessment_state' => 'paid']);
+
+        $paid->refresh();
+
+        $this->assertSame('paid', $paid->fee_assessment_state);
+        $this->assertNotNull($paid->fee_assessed_at);
+        $this->assertSame($clerk->id, (int) $paid->fee_assessed_by);
+        $this->assertDatabaseHas('resident_notifications', [
+            'resident_id' => $paid->resident_id,
+            'title' => 'Certificate fee assessed',
+        ]);
+
+        $free = $this->createRequest('FEE-STATE-FREE');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($free), [
+                ...$this->assessmentPayload($free, '0'),
+                'fee_exemption_basis' => 'Approved indigency exemption',
+            ])
+            ->assertOk()
+            ->assertJson(['fee_assessment_state' => 'free']);
+
+        $free->refresh();
+
+        $this->assertSame('free', $free->fee_assessment_state);
+        $this->assertSame('Approved indigency exemption', $free->fee_exemption_basis);
+        $this->assertDatabaseHas('resident_notifications', [
+            'resident_id' => $free->resident_id,
+            'title' => 'Certificate fee waived',
+        ]);
+
+        $message = ResidentInboxNotification::query()
+            ->where('resident_id', $free->resident_id)
+            ->where('title', 'Certificate fee waived')
+            ->value('message');
+
+        $this->assertStringNotContainsString('Approved indigency exemption', (string) $message);
+    }
+
+    public function test_repeated_assessment_records_fee_changed_without_duplicate_identical_history(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest('FEE-CHANGED');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+
+        $second = $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '80'),
+            ])
+            ->assertOk()
+            ->assertJson(['assessment_version' => 2]);
+
+        $request->refresh();
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '80'),
+            ])
+            ->assertOk()
+            ->assertJson(['assessment_version' => 3]);
+
+        $actions = CertificateRequestStatusHistory::query()
+            ->where('certificate_request_id', $request->id)
+            ->orderBy('id')
+            ->pluck('action')
+            ->all();
+
+        $this->assertSame(['created', 'fee_assessed', 'fee_changed'], $actions);
+        $this->assertSame('80.00', $request->fresh()->fee);
+        $this->assertSame(2, (int) $second->json('assessment_version'));
+    }
+
+    public function test_assessment_is_blocked_after_payment_or_issuance(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $paid = $this->createRequest('FEE-BLOCK-PAID');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($paid), [
+                ...$this->assessmentPayload($paid, '75'),
+            ])
+            ->assertOk();
+
+        $paid->refresh();
+        $this->requestPayment($paid, $clerk);
+
+        $this->actingAs($clerk)
+            ->postJson($this->confirmPaymentUrl($paid), $this->paymentPayload($paid))
+            ->assertOk();
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($paid), [
+                ...$this->assessmentPayload($paid, '90'),
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('fee');
+
+        $issued = $this->createRequest('FEE-BLOCK-ISSUED');
+        $this->createIssuance($issued, $clerk, 0);
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($issued), [
+                ...$this->assessmentPayload($issued, '90'),
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('fee');
+
+        $this->assertSame('50.00', $issued->fresh()->fee);
+    }
+
+    public function test_collection_blocks_reassessment_when_request_payment_columns_were_not_backfilled(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest('FEE-BLOCK-COLLECTION');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+
+        Collection::create([
+            'barangay_id' => $request->barangay_id,
+            'collection_date' => now()->toDateString(),
+            'collection_type' => $this->certificate->name,
+            'amount' => 75,
+            'or_number' => 'OR-FEE-BLOCK-COLLECTION',
+            'payee_name' => $request->resident?->full_name ?? 'Test Resident',
+            'certificate_request_id' => $request->id,
+            'status' => 'Verified',
+            'encoded_by' => $clerk->id,
+            'verified_by' => $clerk->id,
+            'verified_at' => now(),
+        ]);
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '90'),
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('fee');
+
+        $request->refresh();
+
+        $this->assertSame('75.00', $request->fee);
+        $this->assertNull($request->collection_id);
+        $this->assertNull($request->amount_paid);
+        $this->assertNull($request->payment_confirmed_at);
+        $this->assertSame(1, Collection::where('certificate_request_id', $request->id)->count());
+    }
+
+    public function test_legacy_paid_request_is_projected_as_paid_to_residents_and_clerks(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest('FEE-LEGACY-PAID', [
+            'status' => 'Processing',
+            'or_number' => 'OR-FEE-LEGACY-PAID',
+            'amount_paid' => 50,
+            'payment_confirmed_at' => now(),
+            'payment_confirmed_by' => $clerk->id,
+        ]);
+        $resident = Resident::findOrFail($request->resident_id);
+
+        $this->assertNull($request->fee_assessment_state);
+
+        $this->withSession(['resident_id' => $resident->id])
+            ->get('/resident/certificates')
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->component('Resident/Certificates')
+                ->where('requests.data.0.id', $request->id)
+                ->where('requests.data.0.feeAssessmentState', 'paid')
+                ->where('requests.data.0.feeAssessmentLabel', 'Paid'));
+
+        $this->actingAs($clerk)
+            ->get('/clerk/certificates')
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->component('Clerk/Certificates')
+                ->where('requests.data.0.id', $request->id)
+                ->where('requests.data.0.fee_assessment_state', null)
+                ->where('requests.data.0.feeAssessmentState', 'paid'));
+    }
+
+    public function test_clerk_flags_follow_the_paid_payment_workflow(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest('FEE-FLAGS');
+
+        $this->actingAs($clerk)
+            ->patchJson($this->assessFeeUrl($request), [
+                ...$this->assessmentPayload($request, '75'),
+            ])
+            ->assertOk();
+
+        $request->refresh();
+
+        $this->actingAs($clerk)
+            ->getJson('/clerk/certificates/requests/'.$request->id)
+            ->assertOk()
+            ->assertJson([
+                'feeAssessmentState' => 'paid',
+                'canRequestPayment' => true,
+                'canConfirmPayment' => false,
+                'canIssue' => false,
+            ]);
+
+        $this->requestPayment($request, $clerk);
+
+        $this->actingAs($clerk)
+            ->getJson('/clerk/certificates/requests/'.$request->id)
+            ->assertOk()
+            ->assertJson([
+                'canRequestPayment' => false,
+                'canConfirmPayment' => true,
+                'canIssue' => false,
+            ]);
+
+        $this->actingAs($clerk)
+            ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
+            ->assertOk()
+            ->assertJson(['status' => 'Processing']);
+
+        $this->actingAs($clerk)
+            ->getJson('/clerk/certificates/requests/'.$request->id)
+            ->assertOk()
+            ->assertJson([
+                'payment' => [
+                    'amount' => '75.00',
+                    'waived' => false,
+                ],
+                'canIssue' => true,
+            ]);
     }
 
     private function assessmentPayload(CertificateRequest $request, string $fee): array
@@ -421,6 +723,14 @@ class CertificateFeeAssessmentWorkflowTest extends TestCase
     private function confirmPaymentUrl(CertificateRequest $request): string
     {
         return '/clerk/certificates/requests/'.$request->id.'/confirm-payment';
+    }
+
+    private function requestPayment(CertificateRequest $request, $clerk): void
+    {
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/request-payment')
+            ->assertOk()
+            ->assertJson(['status' => 'For Payment']);
     }
 
     private function paymentPayload(CertificateRequest $request): array

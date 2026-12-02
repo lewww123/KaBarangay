@@ -9,6 +9,7 @@ import {
 import { Info } from 'lucide-react';
 import Pagination from '@/components/Pagination';
 import ResidentLayout from '@/layouts/ResidentLayout';
+import { StatusHistoryTimeline } from '@/components/StatusHistoryTimeline';
 import PortalPageSkeleton from '@/components/PortalPageSkeleton';
 import {
     UNSYNCED_STATUSES,
@@ -35,12 +36,12 @@ type Step = 'form' | 'review' | 'success' | 'queued';
 
 type RequestStatus =
     | 'Pending'
-    | 'Needs Action'
     | 'For Payment'
     | 'Processing'
     | 'Ready for Claim'
     | 'Released'
-    | 'Rejected';
+    | 'Rejected'
+    | 'Cancelled';
 
 type CertificateField = {
     key: string;
@@ -73,36 +74,91 @@ type CertificateRequestDetailsRow = {
     value: string;
 };
 
+type StatusHistoryItem = {
+    previous_status: string | null;
+    new_status: string;
+    action: string;
+    changed_at: string | null;
+    changed_at_iso?: string | null;
+    resident_message?: string | null;
+};
+
+type CertificatePayment = {
+    orNumber?: string | null;
+    amount?: string | number | null;
+    date?: string | null;
+    verifiedBy?: string | null;
+    waived?: boolean;
+};
+
 type CertificateRequest = {
     id: number;
     reference: string;
     certificate: string;
     purpose: string;
-    fee: number;
+    fee: number | null;
     status: RequestStatus;
+    feeAssessmentState?: string | null;
+    feeAssessmentLabel?: string;
+    feeAssessedAt?: string | null;
+    payment?: CertificatePayment | null;
+    canCancel?: boolean;
     date: string;
     businessName?: string;
     businessAddress?: string;
     additionalDetails?: string;
     details?: CertificateRequestDetailsRow[];
     adminNote?: string | null;
+    statusHistory?: StatusHistoryItem[];
 };
 
-const formatCertificateFee = (fee: number | null | undefined): string => {
-    if (fee === null || fee === undefined) {
-        return 'Not specified';
-    }
+const formatMoney = (fee: number | string): string =>
+    Number(fee).toLocaleString('en-PH', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
 
-    return fee > 0 ? `₱${fee.toLocaleString()}` : 'Free';
-};
+const formatCertificateFee = (_fee: number | null | undefined): string =>
+    'To be assessed';
 
-const formatAssessedFee = (fee: number | null | undefined): string => {
-    if (fee === null || fee === undefined || fee <= 0) {
+const formatAssessedFee = (
+    fee: number | null | undefined,
+    assessmentState?: string | null,
+): string => {
+    if (assessmentState === 'free') {
         return '';
     }
 
-    return ` of ₱${fee.toLocaleString()}`;
+    if (assessmentState !== 'paid' || fee === null || fee === undefined) {
+        return '';
+    }
+
+    return ` of ₱${formatMoney(fee)}`;
 };
+
+const formatRequestFee = (request: CertificateRequest): string => {
+    if (request.feeAssessmentState === 'free') {
+        return 'Free of Charge';
+    }
+
+    if (request.feeAssessmentState === 'paid' && request.fee !== null) {
+        return `₱${formatMoney(request.fee)}`;
+    }
+
+    return 'To be assessed';
+};
+
+const hasResidentPayment = (
+    payment?: CertificatePayment | null,
+): boolean =>
+    Boolean(payment)
+    && !payment?.waived
+    && Boolean(payment?.orNumber && payment.orNumber.trim() !== '')
+    && payment?.amount !== null
+    && payment?.amount !== undefined
+    && String(payment.amount).trim() !== ''
+    && Number(payment.amount) > 0
+    && Boolean(payment?.date && payment.date.trim() !== '');
 
 interface PageProps {
     resident: {
@@ -1568,6 +1624,36 @@ function RequestDetailsModal({
     request: CertificateRequest;
     onClose: () => void;
 }) {
+    const [confirmingCancel, setConfirmingCancel] = useState(false);
+    const [cancelling, setCancelling] = useState(false);
+    const [cancelError, setCancelError] = useState('');
+
+    const cancelRequest = () => {
+        if (cancelling) return;
+        setCancelling(true);
+        setCancelError('');
+
+        router.post(
+            `/resident/certificates/${request.id}/cancel`,
+            {},
+            {
+                preserveScroll: true,
+                onSuccess: () => {
+                    setConfirmingCancel(false);
+                    onClose();
+                },
+                onError: () => {
+                    setCancelError(
+                        'This request can no longer be cancelled. Please refresh and try again.',
+                    );
+                },
+                onFinish: () => {
+                    setCancelling(false);
+                },
+            },
+        );
+    };
+
     return (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center sm:p-4">
             <div className="flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-w-3xl sm:rounded-xl">
@@ -1603,8 +1689,26 @@ function RequestDetailsModal({
                             <InfoItem label="Submitted" value={request.date} />
                             <InfoItem
                                 label="Assessed Fee"
-                                value={formatCertificateFee(request.fee)}
+                                value={formatRequestFee(request)}
                             />
+                            {hasResidentPayment(request.payment) && (
+                                <>
+                                    <InfoItem
+                                        label="OR Number"
+                                        value={request.payment?.orNumber ?? ''}
+                                    />
+                                    <InfoItem
+                                        label="Payment Date"
+                                        value={formatDisplayDate(
+                                            request.payment?.date ?? '',
+                                        )}
+                                    />
+                                    <InfoItem
+                                        label="Amount Paid"
+                                        value={`₱${formatMoney(request.payment?.amount ?? 0)}`}
+                                    />
+                                </>
+                            )}
                             {request.businessName && (
                                 <InfoItem
                                     label="Business Name"
@@ -1656,6 +1760,13 @@ function RequestDetailsModal({
                         </div>
                     </div>
 
+                    <div className="mt-6">
+                        {(request.certificate === 'Certificate of No Derogatory Record' || request.certificate?.includes('No Derogatory')) && (
+                            <p className="mt-3 text-xs text-ink-muted">No Derogatory requests include confidential staff verification. Only status updates are shown here.</p>
+                        )}
+                        <StatusHistoryTimeline history={request.statusHistory} />
+                    </div>
+
                     {/* TRACK STATUS */}
                     <div className="mt-6">
                         <h3 className="text-lg font-semibold text-ink-strong">
@@ -1668,22 +1779,87 @@ function RequestDetailsModal({
                             <RequestTracker
                                 status={request.status}
                                 fee={request.fee}
+                                feeAssessmentState={request.feeAssessmentState}
                             />
                         </div>
                     </div>
                 </div>
 
                 {/* FOOTER */}
-                <div className="shrink-0 border-t border-line-soft p-4">
+                <div className="flex shrink-0 flex-col-reverse gap-2 border-t border-line-soft p-4 sm:flex-row sm:justify-end">
                     <button
                         type="button"
                         onClick={onClose}
-                        className="min-h-11 w-full rounded-lg bg-brand px-5 text-sm font-semibold text-white transition hover:bg-brand-hover sm:ml-auto sm:block sm:w-auto"
+                        className="min-h-11 w-full rounded-lg bg-brand px-5 text-sm font-semibold text-white transition hover:bg-brand-hover sm:w-auto"
                     >
                         Close
                     </button>
+                    {request.canCancel && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setCancelError('');
+                                setConfirmingCancel(true);
+                            }}
+                            disabled={cancelling}
+                            className="min-h-11 w-full rounded-lg border border-danger/30 bg-danger-soft px-5 text-sm font-semibold text-destructive transition hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
+                        >
+                            Cancel Request
+                        </button>
+                    )}
                 </div>
             </div>
+            {confirmingCancel && (
+                <div
+                    className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="cancel-request-title"
+                >
+                    <div className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl">
+                        <h3
+                            id="cancel-request-title"
+                            className="text-lg font-semibold text-ink-strong"
+                        >
+                            Cancel this certificate request?
+                        </h3>
+                        <p className="mt-2 text-sm leading-6 text-ink-muted">
+                            The request will be marked Cancelled and will no
+                            longer be processed. Cancelled requests and their
+                            records remain retained by the Barangay for history
+                            and audit purposes.
+                        </p>
+                        {cancelError && (
+                            <p
+                                role="alert"
+                                className="mt-3 rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm text-destructive"
+                            >
+                                {cancelError}
+                            </p>
+                        )}
+                        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setConfirmingCancel(false)}
+                                disabled={cancelling}
+                                className="min-h-11 rounded-lg border border-line bg-white px-4 text-sm font-semibold text-ink-strong disabled:opacity-60"
+                            >
+                                Keep Request
+                            </button>
+                            <button
+                                type="button"
+                                onClick={cancelRequest}
+                                disabled={cancelling}
+                                className="min-h-11 rounded-lg bg-danger px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                                {cancelling
+                                    ? 'Cancelling...'
+                                    : 'Yes, Cancel Request'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
@@ -1697,10 +1873,34 @@ function RequestDetailsModal({
 function RequestTracker({
     status,
     fee,
+    feeAssessmentState,
 }: {
     status: RequestStatus;
     fee: number | null;
+    feeAssessmentState?: string | null;
 }) {
+    if (status === 'Cancelled') {
+        return (
+            <div className="rounded-xl border border-line-soft bg-canvas p-4">
+                <div className="flex items-start gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-secondary text-ink-muted">
+                        <CloseIcon />
+                    </div>
+                    <div>
+                        <p className="font-semibold text-ink-strong">
+                            Request Cancelled
+                        </p>
+                        <p className="mt-1 text-sm leading-6 text-ink-muted">
+                            You cancelled this request. It will not be
+                            processed, and its records remain retained by the
+                            Barangay.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
     if (status === 'Rejected') {
         return (
             <div className="rounded-xl border border-red-200 bg-red-50 p-4">
@@ -1715,27 +1915,6 @@ function RequestTracker({
                         <p className="mt-1 text-sm leading-6 text-red-600">
                             Your request could not be processed. Please check
                             the provided reason or contact the barangay office.
-                        </p>
-                    </div>
-                </div>
-            </div>
-        );
-    }
-
-    if (status === 'Needs Action') {
-        return (
-            <div className="rounded-xl border border-orange-200 bg-orange-50 p-4">
-                <div className="flex items-start gap-3">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-orange-100 text-orange-600">
-                        <AlertIcon />
-                    </div>
-                    <div>
-                        <p className="font-semibold text-orange-700">
-                            Action Required
-                        </p>
-                        <p className="mt-1 text-sm leading-6 text-orange-600">
-                            Additional or corrected information is needed before
-                            processing can continue.
                         </p>
                     </div>
                 </div>
@@ -1884,7 +2063,11 @@ function RequestTracker({
                             {getFriendlyStatusTitle(status)}
                         </p>
                         <p className="mt-1 text-sm leading-6 text-ink-muted">
-                            {getStatusMessage(status, fee)}
+                            {getStatusMessage(
+                                status,
+                                fee,
+                                feeAssessmentState,
+                            )}
                         </p>
                     </div>
                 </div>
@@ -2066,10 +2249,10 @@ function getFriendlyStatusTitle(status: RequestStatus) {
             return 'Ready for Claim';
         case 'Released':
             return 'Certificate Released';
-        case 'Needs Action':
-            return 'Action Required';
         case 'Rejected':
             return 'Request Rejected';
+        case 'Cancelled':
+            return 'Request Cancelled';
         default:
             return 'Request Status';
     }
@@ -2084,18 +2267,27 @@ function getFriendlyStatusTitle(status: RequestStatus) {
 function getStatusMessage(
     status: RequestStatus,
     fee: number | null,
+    feeAssessmentState?: string | null,
 ) {
     switch (status) {
         case 'Pending':
             return 'Your request has been received and is waiting for review.';
         case 'For Payment':
-            return `Please pay the assessed fee${formatAssessedFee(fee)} at the barangay office. The Clerk will record the payment before the certificate becomes ready for claim.`;
+            if (feeAssessmentState === 'free') {
+                return 'No payment is required. The Clerk will prepare your certificate.';
+            }
+
+            return `Please pay the assessed fee${formatAssessedFee(fee, feeAssessmentState)} at the barangay office. The Clerk will record the payment before the certificate becomes ready for claim.`;
+        case 'Processing':
+            return 'Your certificate is currently being prepared.';
         case 'Processing':
             return 'Your certificate is currently being prepared.';
         case 'Ready for Claim':
             return 'Your certificate is ready. Please proceed to the barangay office to claim it.';
         case 'Released':
             return 'Your certificate has been successfully released.';
+        case 'Cancelled':
+            return 'You cancelled this request. It will not be processed, and its records remain retained by the Barangay.';
         default:
             return '';
     }
@@ -2154,12 +2346,12 @@ function ReviewRow({
 function StatusBadge({ status }: { status: RequestStatus }) {
     const styles: Record<RequestStatus, string> = {
         Pending: 'bg-warning-soft text-warning',
-        'Needs Action': 'bg-warning-soft text-warning',
         'For Payment': 'bg-brand-soft text-brand',
         Processing: 'bg-info-soft text-info',
         'Ready for Claim': 'bg-success-soft text-success',
         Released: 'bg-secondary text-ink-muted',
         Rejected: 'bg-danger-soft text-destructive',
+        Cancelled: 'bg-secondary text-ink-muted',
     };
 
     return (

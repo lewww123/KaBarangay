@@ -34,7 +34,10 @@ const clearScopedCaches = async () => {
     const previousScope = (await metadata()).scope;
     for (const client of await self.clients.matchAll({ type: 'window' }))
         if (previousScope)
-            client.postMessage({ type: 'KB_PRIVATE_LOCKED', scope: previousScope });
+            client.postMessage({
+                type: 'KB_PRIVATE_LOCKED',
+                scope: previousScope,
+            });
     return Promise.all(
         (await caches.keys())
             .filter((key) => key.startsWith(PAGES) || key.startsWith(SHELL))
@@ -46,6 +49,24 @@ const pageKey = (path) => '/__kb_offline_page/' + encodeURIComponent(path);
 const shellKey = (path) => '/__kb_shell_page/' + encodeURIComponent(path);
 const propsKey = (path) => '/__kb_inertia_props/' + encodeURIComponent(path);
 const MAX_PROPS_BYTES = 1000000;
+const CONFIDENTIAL_REPORT_PATH =
+    /^\/admin\/reports(\/|$)/;
+
+function confidentialUnavailableResponse(request, label) {
+    const headers = {
+        'Cache-Control': 'no-store',
+        'X-KaBarangay-Offline': 'unavailable',
+    };
+    if (request.headers.get('X-Inertia') === 'true')
+        return Response.json(
+            { message: label + ' is unavailable offline.' },
+            { status: 503, headers },
+        );
+    return new Response(label + ' is unavailable offline.', {
+        status: 503,
+        headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+}
 
 // Authorized page data, kept per scope so the live app can navigate offline.
 async function saveProps(path, partial) {
@@ -102,13 +123,18 @@ const pagePath = (input) => {
 // Only the approved offline workflow may keep its page data for live offline use.
 const propsPath = (input) => {
     const path = pagePath(input);
-    return path && /^\/resident\/certificates(?:\?.*)?$/.test(path) ? path : null;
+    return path && /^\/resident\/certificates(?:\?.*)?$/.test(path)
+        ? path
+        : null;
 };
 
 const cacheableAssetResponse = (path, response) => {
     if (!response || !response.ok) return false;
     const type = (response.headers.get('Content-Type') || '').toLowerCase();
-    if (/^\/build\/assets\/.+\.(?:css)$/i.test(path)) return type.includes('text/css') || type.includes('javascript') === false;
+    if (/^\/build\/assets\/.+\.(?:css)$/i.test(path))
+        return (
+            type.includes('text/css') || type.includes('javascript') === false
+        );
     if (/^\/build\/assets\/.+\.(?:js|mjs)$/i.test(path))
         return !type.includes('text/html');
     if (type.includes('text/html') && /^\/build\//.test(path)) return false;
@@ -177,7 +203,11 @@ async function coreShellAssets() {
         });
         if (!response.ok) return fallback;
         if ((response.headers.get('Content-Type') || '').includes('json'))
-            await (await caches.open(ASSETS)).put(req, response.clone()).catch(() => {});
+            await (
+                await caches.open(ASSETS)
+            )
+                .put(req, response.clone())
+                .catch(() => {});
         const manifest = await response.clone().json();
         const app = manifest['resources/js/app.tsx'];
         const css = manifest['resources/css/app.css'];
@@ -324,14 +354,25 @@ let cachedCoreEntry = null;
 async function hasCoreShell() {
     try {
         if (cachedCoreEntry) {
-            const cached = await (await caches.open(ASSETS)).match(cachedCoreEntry);
-            return Boolean(cached && cacheableAssetResponse('/build/' + cachedCoreEntry.split('/build/').pop(), cached));
+            const cached = await (
+                await caches.open(ASSETS)
+            ).match(cachedCoreEntry);
+            return Boolean(
+                cached &&
+                cacheableAssetResponse(
+                    '/build/' + cachedCoreEntry.split('/build/').pop(),
+                    cached,
+                ),
+            );
         }
         const req = new Request(self.location.origin + '/build/manifest.json');
         const response =
             (await (await caches.open(ASSETS)).match(req)) ||
             (await caches.match(req)) ||
-            (await fetch(req, { credentials: 'same-origin', cache: 'no-store' }).catch(() => null));
+            (await fetch(req, {
+                credentials: 'same-origin',
+                cache: 'no-store',
+            }).catch(() => null));
         if (!response || !response.ok) return false;
         if (!(await (await caches.open(ASSETS)).match(req))) {
             try {
@@ -340,7 +381,9 @@ async function hasCoreShell() {
         }
         const manifest = await response.clone().json();
         const app = manifest['resources/js/app.tsx'];
-        const entry = app?.file ? self.location.origin + '/build/' + app.file : null;
+        const entry = app?.file
+            ? self.location.origin + '/build/' + app.file
+            : null;
         if (!entry) return false;
         cachedCoreEntry = entry;
         return Boolean(await (await caches.open(ASSETS)).match(entry));
@@ -372,7 +415,12 @@ async function shellPage(path) {
 
 async function saveShellPage(path, html) {
     const state = await metadata();
-    if (!state.scope || state.pendingLogout || !path || typeof html !== 'string')
+    if (
+        !state.scope ||
+        state.pendingLogout ||
+        !path ||
+        typeof html !== 'string'
+    )
         return;
     if (html.length > MAX_SHELL_BYTES) return;
     const cache = await caches.open(SHELL + state.scope);
@@ -431,7 +479,7 @@ function uncachedNoticeResponse(targetPath, shellAvailable) {
     const message = shellAvailable
         ? 'Walang saved na kopya ng page na ito sa device. Buksan ang isang page na na-save mo habang online.'
         : 'Kailangan ng internet connection para ma-load ang KaBarangay sa unang paggamit o kapag wala pang naka-cache na resources sa device na ito.';
-    const html = `<!doctype html><html lang="fil"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title}</title><style>body{margin:0;font:16px/1.6 system-ui,sans-serif;background:#f6f7f9;color:#1f2937}main{max-width:720px;margin:32px auto;padding:20px} .card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:20px;box-shadow:0 1px 2px rgba(0,0,0,.04)} h1{font-size:1.25rem;margin:0 0 8px} p{margin:0 0 12px;color:#374151} .path{font-family:ui-monospace,monospace;font-size:.85rem;background:#f3f4f6;padding:6px 8px;border-radius:8px;word-break:break-all} a,button{display:inline-block;margin-right:10px;margin-top:8px;padding:9px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;color:#111827;text-decoration:none;cursor:pointer} .primary{background:#0f766e;border-color:#0f766e;color:#fff}</style></head><body><main><div class="card"><p style="font-size:.85rem;color:#0f766e;font-weight:600;margin-bottom:6px">KaBarangay · Offline</p><h1>Hindi available offline ang page na ito</h1><p>${message}</p><p class="path">${path.replace(/[<>&"]/g,'')}</p><p style="font-size:.9rem">Hindi live data ang ipapakita mula sa cache. Kailangan ng internet para sa bagong impormasyon, pag-submit, pagbayad, o pag-approve.</p><div><a class="primary" href="/resident/certificates">Buksan ang saved app</a><a href="/resident/login">Resident login</a><a href="/staff/login">Staff login</a><button type="button" onclick="location.reload()">Subukan ulit</button></div></div></main></body></html>`;
+    const html = `<!doctype html><html lang="fil"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title}</title><style>body{margin:0;font:16px/1.6 system-ui,sans-serif;background:#f6f7f9;color:#1f2937}main{max-width:720px;margin:32px auto;padding:20px} .card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:20px;box-shadow:0 1px 2px rgba(0,0,0,.04)} h1{font-size:1.25rem;margin:0 0 8px} p{margin:0 0 12px;color:#374151} .path{font-family:ui-monospace,monospace;font-size:.85rem;background:#f3f4f6;padding:6px 8px;border-radius:8px;word-break:break-all} a,button{display:inline-block;margin-right:10px;margin-top:8px;padding:9px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;color:#111827;text-decoration:none;cursor:pointer} .primary{background:#0f766e;border-color:#0f766e;color:#fff}</style></head><body><main><div class="card"><p style="font-size:.85rem;color:#0f766e;font-weight:600;margin-bottom:6px">KaBarangay · Offline</p><h1>Hindi available offline ang page na ito</h1><p>${message}</p><p class="path">${path.replace(/[<>&"]/g, '')}</p><p style="font-size:.9rem">Hindi live data ang ipapakita mula sa cache. Kailangan ng internet para sa bagong impormasyon, pag-submit, pagbayad, o pag-approve.</p><div><a class="primary" href="/resident/certificates">Buksan ang saved app</a><a href="/resident/login">Resident login</a><a href="/staff/login">Staff login</a><button type="button" onclick="location.reload()">Subukan ulit</button></div></div></main></body></html>`;
     return new Response(html, {
         status: 200,
         headers: {
@@ -454,9 +502,13 @@ async function fallback(request, degraded) {
         if (url.pathname === '/offline.html')
             return (await caches.open(ASSETS)).match('/offline.html');
         if (url.pathname === '/offline-certificates.html')
-            return (await caches.open(ASSETS)).match('/offline-certificates.html');
+            return (await caches.open(ASSETS)).match(
+                '/offline-certificates.html',
+            );
         if (url.pathname === '/offline-attendance.html')
-            return (await caches.open(ASSETS)).match('/offline-attendance.html');
+            return (await caches.open(ASSETS)).match(
+                '/offline-attendance.html',
+            );
         // Prefer the actual bootable KaBarangay/Inertia shell so the app interface
         // (layout, sidebar, navigation, portal design) remains available offline.
         const bootable = await shellPage(path);
@@ -493,17 +545,23 @@ async function fallback(request, degraded) {
             // scope-partitioned data already loaded on this device.
             let props = saved.props;
             if (partial) {
-                const only = (request.headers.get('X-Inertia-Partial-Data') || '')
+                const only = (
+                    request.headers.get('X-Inertia-Partial-Data') || ''
+                )
                     .split(',')
                     .filter((key) => key && key in props);
-                props = Object.fromEntries(only.map((key) => [key, saved.props[key]]));
+                props = Object.fromEntries(
+                    only.map((key) => [key, saved.props[key]]),
+                );
                 if (!only.length) props = {};
             }
             return Response.json(
                 {
                     component: saved.component,
                     props: { ...props, offlineCached: true },
-                    url: new URL(request.url).pathname + new URL(request.url).search,
+                    url:
+                        new URL(request.url).pathname +
+                        new URL(request.url).search,
                     version: request.headers.get('X-Inertia-Version') || null,
                 },
                 {
@@ -520,13 +578,20 @@ async function fallback(request, degraded) {
             // Keep already loaded props during a failed deferred/poll request.
             return Response.json(
                 {
-                    component: request.headers.get('X-Inertia-Partial-Component'),
+                    component: request.headers.get(
+                        'X-Inertia-Partial-Component',
+                    ),
                     props: {},
-                    url: new URL(request.url).pathname + new URL(request.url).search,
+                    url:
+                        new URL(request.url).pathname +
+                        new URL(request.url).search,
                     version: request.headers.get('X-Inertia-Version') || null,
                 },
                 {
-                    headers: { 'X-Inertia': 'true', 'Cache-Control': 'no-store' },
+                    headers: {
+                        'X-Inertia': 'true',
+                        'Cache-Control': 'no-store',
+                    },
                 },
             );
         }
@@ -560,9 +625,13 @@ self.addEventListener('fetch', (event) => {
                     });
                     if (
                         response.ok &&
-                        (response.headers.get('Content-Type') || '').includes('json')
+                        (response.headers.get('Content-Type') || '').includes(
+                            'json',
+                        )
                     )
-                        await (await caches.open(ASSETS)).put(request, response.clone());
+                        await (
+                            await caches.open(ASSETS)
+                        ).put(request, response.clone());
                     return response;
                 } catch {
                     return (
@@ -600,6 +669,9 @@ self.addEventListener('fetch', (event) => {
                 const isLogout =
                     request.method === 'POST' &&
                     ['/logout', '/resident/logout'].includes(url.pathname);
+                const isConfidentialReport = CONFIDENTIAL_REPORT_PATH.test(
+                    url.pathname,
+                );
                 if (isLogout) {
                     await ordered(() => logout(url.pathname));
                     let response;
@@ -609,7 +681,9 @@ self.addEventListener('fetch', (event) => {
                         return request.headers.get('X-Inertia') === 'true'
                             ? new Response(null, {
                                   status: 409,
-                                  headers: { 'X-Inertia-Location': OFFLINE_LOGOUT },
+                                  headers: {
+                                      'X-Inertia-Location': OFFLINE_LOGOUT,
+                                  },
                               })
                             : Response.redirect(
                                   self.location.origin + OFFLINE_LOGOUT,
@@ -627,10 +701,24 @@ self.addEventListener('fetch', (event) => {
                 } catch (error) {
                     if (authRequest) throw error;
                 }
+                if (isConfidentialReport) {
+                    try {
+                        return await fetch(request, {
+                            cache: 'no-store',
+                            credentials: 'same-origin',
+                        });
+                    } catch {
+                        return confidentialUnavailableResponse(
+                            request,
+                            'Confidential report data',
+                        );
+                    }
+                }
                 const response = await fetch(request);
                 if (
                     response.status === 503 &&
-                    response.headers.get('X-KaBarangay-Offline') === 'unavailable'
+                    response.headers.get('X-KaBarangay-Offline') ===
+                        'unavailable'
                 ) {
                     // The server answered but its account database did not. Treat it
                     // like a lost connection — this account's own saved copy, or the
@@ -646,12 +734,22 @@ self.addEventListener('fetch', (event) => {
                         if (requestEpoch !== authEpoch) return;
                         authEpoch++;
                         await clearScopedCaches();
-                        await writeMetadata({ scope: null, pendingLogout: null });
+                        await writeMetadata({
+                            scope: null,
+                            pendingLogout: null,
+                        });
                     });
-                } else if (response.ok && response.headers.has('X-KaBarangay-Offline-Scope')) {
-                    const scope = response.headers.get('X-KaBarangay-Offline-Scope') || null;
+                } else if (
+                    response.ok &&
+                    response.headers.has('X-KaBarangay-Offline-Scope')
+                ) {
+                    const scope =
+                        response.headers.get('X-KaBarangay-Offline-Scope') ||
+                        null;
                     await ordered(() =>
-                        requestEpoch === authEpoch ? setScope(scope) : undefined,
+                        requestEpoch === authEpoch
+                            ? setScope(scope)
+                            : undefined,
                     );
                 }
                 const navigationPath =
@@ -662,34 +760,50 @@ self.addEventListener('fetch', (event) => {
                     !authRequest &&
                     navigationPath &&
                     response.ok &&
-                    (response.headers.get('Content-Type') || '').includes('text/html') &&
+                    (response.headers.get('Content-Type') || '').includes(
+                        'text/html',
+                    ) &&
                     response.headers.has('X-KaBarangay-Offline-Scope')
                 ) {
-                    const shellScope = response.headers.get('X-KaBarangay-Offline-Scope') || null;
+                    const shellScope =
+                        response.headers.get('X-KaBarangay-Offline-Scope') ||
+                        null;
                     const shellHtml = response.clone();
                     event.waitUntil(
                         ordered(async () => {
                             const state = await metadata();
-                            if (!shellScope || state.scope !== shellScope || state.pendingLogout) return;
-                            const html = await shellHtml.text().catch(() => null);
+                            if (
+                                !shellScope ||
+                                state.scope !== shellScope ||
+                                state.pendingLogout
+                            )
+                                return;
+                            const html = await shellHtml
+                                .text()
+                                .catch(() => null);
                             if (html) await saveShellPage(navigationPath, html);
                         }),
                     );
                 }
-                const path = request.method === 'GET' ? propsPath(request.url) : null;
+                const path =
+                    request.method === 'GET' ? propsPath(request.url) : null;
                 if (
                     !authRequest &&
                     path &&
                     response.ok &&
                     request.headers.get('X-Inertia') === 'true' &&
-                    (response.headers.get('Content-Type') || '').includes('application/json')
+                    (response.headers.get('Content-Type') || '').includes(
+                        'application/json',
+                    )
                 )
                     event.waitUntil(
                         response
                             .clone()
                             .json()
                             .then((body) =>
-                                body && body.props ? saveProps(path, body) : undefined,
+                                body && body.props
+                                    ? saveProps(path, body)
+                                    : undefined,
                             )
                             .catch(() => {}),
                     );
@@ -710,7 +824,9 @@ self.addEventListener('message', (event) => {
                 const data = event.data || {};
                 if (data.type === 'KB_LOGOUT') {
                     await logout(
-                        data.path === '/logout' ? '/logout' : '/resident/logout',
+                        data.path === '/logout'
+                            ? '/logout'
+                            : '/resident/logout',
                     );
                     reply({ ok: true });
                     return;
@@ -747,7 +863,11 @@ self.addEventListener('message', (event) => {
                     if (state.scope && !state.pendingLogout) {
                         const cache = await caches.open(PAGES + state.scope);
                         for (const key of await cache.keys()) {
-                            const item = await (await cache.match(key)).json().catch(() => null);
+                            const item = await (
+                                await cache.match(key)
+                            )
+                                .json()
+                                .catch(() => null);
                             if (!item || !item.path) continue;
                             if (Date.now() - item.savedAt <= MAX_AGE)
                                 pages.push({
@@ -775,7 +895,11 @@ self.addEventListener('message', (event) => {
                     return;
                 }
                 const path = pagePath(data.path);
-                if (!path || typeof data.html !== 'string' || data.html.length > 1500000) {
+                if (
+                    !path ||
+                    typeof data.html !== 'string' ||
+                    data.html.length > 1500000
+                ) {
                     reply({ ok: false });
                     return;
                 }
@@ -810,7 +934,10 @@ self.addEventListener('message', (event) => {
                     }),
                 );
                 const keys = await pages.keys();
-                for (const key of keys.slice(0, Math.max(0, keys.length - MAX_PAGES)))
+                for (const key of keys.slice(
+                    0,
+                    Math.max(0, keys.length - MAX_PAGES),
+                ))
                     await pages.delete(key);
                 reply({ ok: true, savedAt });
             } catch {

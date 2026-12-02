@@ -355,7 +355,7 @@ class SettingsController extends Controller
         $tables['certificate_requests'] = $this->exportDirect(
             'certificate_requests',
             $barangayId,
-            ['id', 'barangay_id', 'resident_id', 'certificate_id', 'reference', 'purpose', 'fee', 'status', 'business_name', 'business_address', 'additional_details', 'submitted_at', 'reviewed_at', 'processing_at', 'ready_for_claim_at', 'released_at', 'rejected_at', 'created_at', 'updated_at'],
+            ['id', 'barangay_id', 'resident_id', 'certificate_id', 'reference', 'purpose', 'fee', 'status', 'business_name', 'business_address', 'submitted_at', 'reviewed_at', 'processing_at', 'ready_for_claim_at', 'released_at', 'rejected_at', 'created_at', 'updated_at'],
         );
 
         $tables['announcements'] = $this->exportDirect(

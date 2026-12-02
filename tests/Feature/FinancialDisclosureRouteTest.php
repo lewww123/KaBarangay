@@ -74,6 +74,32 @@ class FinancialDisclosureRouteTest extends TestCase
             ->assertInertia(fn ($page) => $page->component($component));
     }
 
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function writeEndpoints(): array
+    {
+        return [
+            'annual budget' => ['/admin/financial-disclosure/annual-budgets'],
+            'fund source' => ['/admin/financial-disclosure/fund-sources'],
+        ];
+    }
+
+    #[DataProvider('writeEndpoints')]
+    public function test_guest_cannot_write_annual_budget_data(string $url): void
+    {
+        $this->post($url)->assertRedirect(route('login'));
+    }
+
+    #[DataProvider('writeEndpoints')]
+    public function test_non_admin_staff_cannot_write_annual_budget_data(string $url): void
+    {
+        $barangay = $this->createBarangay('Clerk Budget Barangay', 'FD-CLERK-BUDGET');
+        $clerk = $this->createStaff($barangay, 'clerk');
+
+        $this->actingAs($clerk)->post($url)->assertForbidden();
+    }
+
     public function test_attachment_upload_frontend_endpoint_matches_registered_route(): void
     {
         $route = Route::getRoutes()->getByName('admin.financial-disclosure.attachments.store');

@@ -1,11 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
 import { Deferred, Head, router, usePage } from '@inertiajs/react';
+import { useEffect, useRef, useState } from 'react';
 import AdminPageSkeleton from '@/components/AdminPageSkeleton';
+import { StatusHistoryTimeline } from '@/components/StatusHistoryTimeline';
 import AdminLayout from '@/layouts/AdminLayout';
 
 interface CertificateRequestDetailRow {
     label: string;
     value: string;
+}
+
+interface StatusHistoryItem {
+    previous_status: string | null;
+    new_status: string;
+    action: string;
+    changed_at: string | null;
+    changed_at_iso?: string | null;
+    actor_name?: string | null;
+    actor_role?: string | null;
+    source?: string | null;
+    remarks?: string | null;
 }
 
 interface CertificateRequestRow {
@@ -26,6 +39,7 @@ interface CertificateRequestRow {
     status: string;
     admin_note?: string | null;
     submitted_at: string;
+    status_history?: StatusHistoryItem[];
 }
 
 interface Props {
@@ -69,7 +83,7 @@ const CERTIFICATE_PARTIAL_PROPS = ['requests', 'stats', 'filters'];
 
 const statusStyles: Record<string, string> = {
     Pending: 'bg-[#fff4d8] text-[#8a6700]',
-    'Needs Action': 'bg-[#fff0e5] text-[#a65316]',
+    // 7 official statuses only. Legacy statuses render via fallback.
     'For Payment': 'bg-[#f3ecff] text-[#6f42a5]',
     Processing: 'bg-[#eef3fb] text-[#416b9c]',
     'Ready for Claim': 'bg-canvas text-brand',
@@ -114,6 +128,7 @@ function CertificatesContent({
     const [searchQuery, setSearchQuery] = useState(filters?.search ?? '');
 
     const lastQueried = useRef((filters?.search ?? '').trim());
+    const [selectedRequest, setSelectedRequest] = useState<CertificateRequestRow | null>(null);
 
     const hasFilters = searchQuery.trim() !== '' || filterStatus !== '';
 
@@ -304,7 +319,8 @@ function CertificatesContent({
                                 rows.map((request) => (
                                     <tr
                                         key={request.id}
-                                        className="hover:bg-canvas/80"
+                                        className="cursor-pointer hover:bg-canvas/80"
+                                        onClick={() => setSelectedRequest(request)}
                                     >
                                         <td className="px-5 py-3.5 font-mono text-xs font-semibold text-ink-strong">
                                             {request.reference}
@@ -353,6 +369,30 @@ function CertificatesContent({
                     onNavigate={navigateRequests}
                 />
             </div>
+
+            {selectedRequest && (
+                <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-4 sm:items-center">
+                    <div className="max-h-[92vh] w-full max-w-4xl overflow-hidden rounded-2xl bg-white shadow-xl">
+                        <div className="flex items-center justify-between border-b border-line-soft px-5 py-4">
+                            <div>
+                                <h2 className="text-lg font-semibold text-ink-strong">Certificate Request</h2>
+                                <p className="text-sm text-ink-muted">{selectedRequest.reference} · {selectedRequest.resident.name}</p>
+                            </div>
+                            <button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-ink-muted hover:bg-canvas">Close</button>
+                        </div>
+                        <div className="space-y-4 overflow-y-auto p-5">
+                            <div className="grid gap-3 sm:grid-cols-2 text-sm">
+                                <div><p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted">Certificate</p><p className="font-medium text-ink-strong">{selectedRequest.certificate}</p></div>
+                                <div><p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted">Status</p><span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${statusStyles[selectedRequest.status] ?? 'bg-secondary text-ink-muted'}`}>{selectedRequest.status}</span></div>
+                                <div><p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted">Purpose</p><p className="text-ink-strong">{selectedRequest.purpose || '—'}</p></div>
+                                <div><p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted">Fee</p><p className="text-ink-strong">{formatPeso(selectedRequest.fee)}</p></div>
+                            </div>
+                            {selectedRequest.certificate === 'Certificate of No Derogatory Record' && <p className="mb-2 text-[11px] text-amber-800">Confidential verification details are restricted to authorized Clerk review. Admin monitoring shows status history only.</p>}
+                            <StatusHistoryTimeline history={selectedRequest.status_history} internal />
+                        </div>
+                    </div>
+                </div>
+            )}
         </AdminLayout>
     );
 }

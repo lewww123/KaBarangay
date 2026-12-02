@@ -18,20 +18,31 @@ export function FinancialPageHeader({
     eyebrow,
     title,
     description,
+    actions,
 }: {
     eyebrow: string;
     title: string;
     description: string;
+    actions?: ReactNode;
 }) {
     return (
         <header className="border-line-soft border-b pb-5">
-            <p className="text-brand text-sm font-medium">{eyebrow}</p>
-            <h1 className="text-ink-strong mt-1 text-2xl font-semibold">
-                {title}
-            </h1>
-            <p className="text-ink-muted mt-2 max-w-3xl text-sm leading-6">
-                {description}
-            </p>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                    <p className="text-brand text-sm font-medium">{eyebrow}</p>
+                    <h1 className="text-ink-strong mt-1 text-2xl font-semibold">
+                        {title}
+                    </h1>
+                    <p className="text-ink-muted mt-2 max-w-3xl text-sm leading-6">
+                        {description}
+                    </p>
+                </div>
+                {actions ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                        {actions}
+                    </div>
+                ) : null}
+            </div>
         </header>
     );
 }
@@ -40,24 +51,29 @@ export function FinancialSection({
     id,
     title,
     description,
+    actions,
     children,
 }: {
     id: string;
     title: string;
     description?: string;
+    actions?: ReactNode;
     children: ReactNode;
 }) {
     return (
         <section aria-labelledby={id} className="space-y-4">
-            <div>
-                <h2 id={id} className="text-ink-strong text-lg font-semibold">
-                    {title}
-                </h2>
-                {description && (
-                    <p className="text-ink-muted mt-1 text-sm leading-6">
-                        {description}
-                    </p>
-                )}
+            <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                    <h2 id={id} className="text-ink-strong text-lg font-semibold">
+                        {title}
+                    </h2>
+                    {description && (
+                        <p className="text-ink-muted mt-1 text-sm leading-6">
+                            {description}
+                        </p>
+                    )}
+                </div>
+                {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
             </div>
             {children}
         </section>
@@ -72,7 +88,7 @@ export function FinancialMetric({
 }: {
     label: string;
     value: string;
-    hint: string;
+    hint?: string;
     icon: LucideIcon;
 }) {
     return (
@@ -90,7 +106,9 @@ export function FinancialMetric({
                     <Icon className="size-[18px]" />
                 </span>
             </div>
-            <p className="text-ink-muted mt-3 text-xs leading-5">{hint}</p>
+            {hint ? (
+                <p className="text-ink-muted mt-3 text-xs leading-5">{hint}</p>
+            ) : null}
         </div>
     );
 }

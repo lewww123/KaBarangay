@@ -237,7 +237,7 @@ class AnnouncementManagementTest extends TestCase
             ->delete('/clerk/announcements/'.$announcement->id)
             ->assertRedirect();
 
-        $this->assertDatabaseMissing('announcements', ['id' => $announcement->id]);
+        $this->assertSoftDeleted('announcements', ['id' => $announcement->id]);
     }
 
     public function test_clerk_cannot_create_announcement_for_unapproved_audience(): void

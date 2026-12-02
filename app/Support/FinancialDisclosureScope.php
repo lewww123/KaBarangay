@@ -3,11 +3,14 @@
 namespace App\Support;
 
 use App\Models\Allocation;
+use App\Models\AnnualBudget;
+use App\Models\AnnualBudgetAmendment;
 use App\Models\BudgetAmendment;
 use App\Models\Collection;
 use App\Models\Disbursement;
 use App\Models\DisclosurePeriod;
 use App\Models\FinancialAttachment;
+use App\Models\FinancialFundSource;
 use App\Models\User;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Builder;
@@ -127,6 +130,32 @@ final class FinancialDisclosureScope
     {
         return FinancialAttachment::query()
             ->whereHas('uploadedBy', fn (Builder $query) => $query->where('barangay_id', $barangayId));
+    }
+
+    public static function annualBudgets(int $barangayId): Builder
+    {
+        return AnnualBudget::query()->where('barangay_id', $barangayId);
+    }
+
+    public static function annualBudget(int $barangayId, string $id): AnnualBudget
+    {
+        $budget = self::annualBudgets($barangayId)->whereKey($id)->first();
+        abort_unless($budget !== null, 404);
+
+        return $budget;
+    }
+
+    public static function fundSources(int $barangayId): Builder
+    {
+        return FinancialFundSource::query()
+            ->where('barangay_id', $barangayId)
+            ->where('is_active', true);
+    }
+
+    public static function annualBudgetAmendments(int $barangayId): Builder
+    {
+        return AnnualBudgetAmendment::query()
+            ->whereHas('annualBudget', fn (Builder $query) => $query->where('barangay_id', $barangayId));
     }
 
     public static function userBelongsToBarangay(int $barangayId, int $userId): bool

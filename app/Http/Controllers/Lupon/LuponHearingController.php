@@ -157,7 +157,9 @@ class LuponHearingController extends Controller
 
     private static function validatePhaseDate(LuponCase $case, string $phase, string $date): void
     {
-        if ($phase === 'Arbitration') { return; }
+        if ($phase === 'Arbitration') {
+            return;
+        }
         $first = $case->hearings()->where('phase', $phase)->orderBy('hearing_number')->first();
         $start = $phase === 'Kapitan' ? $case->mediation_started_at : $case->conciliation_started_at;
         $deadline = $phase === 'Kapitan' ? $case->mediation_deadline_at : ($case->conciliation_extended_until ?? $case->conciliation_deadline_at);

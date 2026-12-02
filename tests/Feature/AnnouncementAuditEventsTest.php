@@ -302,14 +302,14 @@ class AnnouncementAuditEventsTest extends TestCase
             ->delete('/clerk/announcements/'.$announcement->id)
             ->assertRedirect();
 
-        $this->assertDatabaseMissing('announcements', ['id' => $announcement->id]);
+        $this->assertSoftDeleted('announcements', ['id' => $announcement->id]);
 
-        // Approval history is cascade-deleted with the announcement...
-        $this->assertDatabaseMissing('announcement_approval_logs', [
+        // Approval/history records are preserved for auditability.
+        $this->assertDatabaseHas('announcement_approval_logs', [
             'announcement_id' => $announcement->id,
         ]);
 
-        // ...but the unified audit rows survive (no foreign key on entity_id).
+        // Unified audit rows survive as well.
         $rows = $this->rows()
             ->where('entity_id', $announcement->id)
             ->values();
@@ -482,7 +482,7 @@ class AnnouncementAuditEventsTest extends TestCase
             ->delete('/senior/announcements/'.$announcement->id)
             ->assertRedirect();
 
-        $this->assertDatabaseMissing('announcements', ['id' => $announcement->id]);
+        $this->assertSoftDeleted('announcements', ['id' => $announcement->id]);
 
         $rows = $this->rows()
             ->where('entity_id', $announcement->id)
@@ -558,7 +558,7 @@ class AnnouncementAuditEventsTest extends TestCase
             ->delete('/pwd/announcements/'.$announcement->id)
             ->assertRedirect();
 
-        $this->assertDatabaseMissing('announcements', ['id' => $announcement->id]);
+        $this->assertSoftDeleted('announcements', ['id' => $announcement->id]);
 
         $rows = $this->rows()
             ->where('entity_id', $announcement->id)

@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\SendResidentUpdateEmail;
 use App\Mail\ResidentUpdateMail;
 use App\Models\AnnouncementAttendance;
+use App\Models\Certificate;
 use App\Models\CertificateRequest;
 use App\Models\ResidentInboxNotification;
 use App\Observers\ResidentUpdateObserver;
@@ -86,14 +87,28 @@ class ResidentNotificationTest extends TestCase
         Bus::fake();
         $barangay = $this->createBarangay('Certificate', 'CERT-NOTIFY');
         $resident = $this->createResident($barangay, $this->createPurok($barangay));
-        // Exercise the observer payload without bypassing certificate workflow prerequisites in production.
-        $record = new CertificateRequest(['barangay_id' => $barangay->id, 'resident_id' => $resident->id, 'reference' => 'CERT-TEST', 'status' => 'Processing']);
-        $record->id = 123;
-        $record->wasRecentlyCreated = true;
+        $certificate = Certificate::create([
+            'barangay_id' => $barangay->id,
+            'code' => 'CERT-NOTIFY',
+            'name' => 'Certificate of Residency',
+            'fee' => 0,
+            'is_active' => true,
+        ]);
+        $record = CertificateRequest::create([
+            'barangay_id' => $barangay->id,
+            'resident_id' => $resident->id,
+            'certificate_id' => $certificate->id,
+            'reference' => 'CERT-TEST',
+            'purpose' => 'Test',
+            'fee' => 0,
+            'status' => 'Processing',
+            'submitted_at' => now(),
+        ]);
         $observer = new ResidentUpdateObserver;
         $observer->saved($record);
         $this->assertDatabaseCount('resident_notifications', 0);
-        $record->status = 'Ready for Claim';
+        $record = $record->fresh();
+        $record->update(['status' => 'Ready for Claim']);
         $observer->saved($record);
         $observer->saved($record);
         $this->assertDatabaseCount('resident_notifications', 1);

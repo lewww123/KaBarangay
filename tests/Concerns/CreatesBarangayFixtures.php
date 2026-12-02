@@ -13,13 +13,10 @@ use App\Models\Sector;
 use App\Models\StaffAssignment;
 use App\Models\User;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
-use Illuminate\Support\Testing\Fakes\MailFake;
 
 trait CreatesBarangayFixtures
 {
-
     private function createBarangay(string $name, string $code): Barangay
     {
         return Barangay::create([
@@ -74,8 +71,9 @@ trait CreatesBarangayFixtures
             default => $role,
         };
 
+        $assignment = null;
         if (in_array($department, ['admin', 'clerk', 'lupon', 'pwd', 'senior'], true)) {
-            StaffAssignment::create([
+            $assignment = StaffAssignment::create([
                 'user_id' => $user->id,
                 'resident_id' => $resident->id,
                 'barangay_id' => $barangay->id,
@@ -85,7 +83,12 @@ trait CreatesBarangayFixtures
             ]);
         }
 
-        return $user->load('staffAssignments');
+        $user->load('staffAssignments');
+        if ($assignment) {
+            $this->withSession(['staff_assignment_id' => $assignment->id]);
+        }
+
+        return $user;
     }
 
     /** Log in a staff member with their session-scoped staff assignment. */

@@ -2,12 +2,20 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Http\Controllers\CertificateController;
 use App\Http\Controllers\Controller;
 use App\Models\Announcement;
 use App\Models\CertificateIssuance;
+use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
+use App\Models\Collection;
 use App\Models\LuponCase;
 use App\Models\Resident;
 use App\Support\AnnouncementType;
+use App\Support\AuditLogger;
+use App\Support\CollectionAnalytics;
+use App\Support\CommunityProfilingReportService;
+use App\Support\ReportsCenterService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Http\Request;
@@ -26,7 +34,22 @@ class ReportsController extends Controller
 
     private const CATEGORIES = ['all', 'population', 'certificates', 'lupon', 'programs', 'financial'];
 
-    public function index(Request $request): Response
+    private const CERTIFICATE_REPORT_MAX_ROWS = 5000;
+
+    public function index(Request $request, ReportsCenterService $center): Response
+    {
+        return Inertia::render('Admin/ReportsCenter', [
+            'reports_center' => $center->catalog($request->user()),
+        ]);
+    }
+
+    public function legacy(Request $request, CommunityProfilingReportService $profilingReports): Response
+    {
+        return Inertia::render('Admin/Reports', $this->legacyProps($request, $profilingReports));
+    }
+
+    /** @return array<string,mixed> */
+    private function legacyProps(Request $request, CommunityProfilingReportService $profilingReports): array
     {
         $filters = $this->validatedFilters($request);
         $barangayId = (int) $request->user()->barangay_id;
@@ -38,11 +61,21 @@ class ReportsController extends Controller
                 return $report;
             }
 
-            // Current population uses the same live cohort as the Residents directory.
             return $report = $this->buildReport($barangayId, $filters);
         };
 
-        return Inertia::render('Admin/Reports', [
+        $profilingFilters = $profilingReports->normalizeFilters($request->only(['report_type', 'purok_id', 'sex', 'age_group', 'sector', 'paper_size', 'orientation', 'date_from', 'date_to', 'search']));
+        $profilingTypes = $profilingReports->reportTypes($request->user());
+        $reportType = (string) $request->query('report_type', $profilingTypes[0]['key'] ?? 'barangay_population');
+        if (! collect($profilingTypes)->contains(fn ($t) => $t['key'] === $reportType)) {
+            $reportType = $profilingTypes[0]['key'] ?? 'barangay_population';
+        }
+        $reportPage = max(1, (int) $request->query('report_page', 1));
+        $reportPerPage = min(50, max(10, (int) $request->query('report_per_page', 15)));
+
+        $detailFilters = $this->certificateReportFilters($request);
+
+        return [
             'filters' => $filters,
             'window' => [
                 'from' => $window['date_from'],
@@ -56,34 +89,271 @@ class ReportsController extends Controller
             'lupon' => $this->deferProp(fn () => $resolveReport()['lupon']),
             'programs' => $this->deferProp(fn () => $resolveReport()['programs']),
             'financial' => $this->deferProp(fn () => $resolveReport()['financial']),
+            'revenueDetails' => $this->deferProp(fn () => $this->revenueDetailsPayload($request, $detailFilters)),
+            'releasedDetails' => $this->deferProp(fn () => $this->releasedDetailsPayload($request, $detailFilters)),
+            'certificateReportFilters' => [
+                'search' => $detailFilters['search'],
+                'certificate_type' => $detailFilters['certificate_type'],
+                'payment_status' => $detailFilters['payment_status'],
+            ],
+            'profiling' => [
+                'report_types' => $profilingTypes,
+                'selected_report_type' => $reportType,
+                'filters' => $profilingFilters,
+                'filter_options' => $profilingReports->filterOptions($request->user()),
+            ],
+            'profilingTable' => $this->deferProp(fn () => $profilingReports->tableData($request->user(), $reportType, $profilingFilters, $reportPerPage, $reportPage)),
+        ];
+    }
+
+    public function centerData(Request $request, string $reportKey, ReportsCenterService $center)
+    {
+        $catalog = $center->catalog($request->user());
+        $center->report($catalog, $reportKey);
+        $filters = $this->centerFilters($request, $center);
+        $page = max(1, (int) $request->query('page', 1));
+        $perPage = min(100, max(10, (int) $request->query('per_page', 15)));
+        $sort = (string) $request->query('sort', 'default');
+        $direction = (string) $request->query('direction', 'asc');
+        $payload = $center->paginate($request->user(), $reportKey, $filters, $perPage, $page, $sort, $direction);
+
+        AuditLogger::record('report.data_viewed', $request->user()->barangay_id, $request->user()->id, 'report', null, [
+            'action' => 'view',
+            'report_type' => $reportKey,
+            'record_count' => (int) $payload['total'],
+        ], $request->ip());
+
+        return response()->json($payload)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function centerPreview(Request $request, string $reportKey, ReportsCenterService $center)
+    {
+        $catalog = $center->catalog($request->user());
+        $center->report($catalog, $reportKey);
+        $filters = $this->centerFilters($request, $center);
+        $document = $center->document($request->user(), $reportKey, $filters, (string) $request->query('sort', 'default'), (string) $request->query('direction', 'asc'));
+
+        AuditLogger::record('report.previewed', $request->user()->barangay_id, $request->user()->id, 'report', null, [
+            'action' => 'preview',
+            'report_type' => $reportKey,
+            'record_count' => (int) $document['total'],
+        ], $request->ip());
+
+        return response()->json($document)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function centerExportExcel(Request $request, string $reportKey, ReportsCenterService $center): StreamedResponse
+    {
+        $user = $request->user();
+        $catalog = $center->catalog($user);
+        $center->report($catalog, $reportKey);
+        if (! $center->canExport($user, $reportKey)) {
+            AuditLogger::record('report.export_denied', $user->barangay_id, $user->id, 'report', null, [
+                'action' => 'export',
+                'reason_code' => 'export_not_allowed',
+                'report_type' => $reportKey,
+            ], $request->ip());
+            abort(403);
+        }
+        $filters = $this->centerFilters($request, $center);
+        $document = $center->document($request->user(), $reportKey, $filters, (string) $request->query('sort', 'default'), (string) $request->query('direction', 'asc'));
+        $report = $this->centerXlsxReport($document);
+        $filename = preg_replace('/[^a-z0-9_-]+/i', '-', $reportKey).'-'.now()->format('Ymd-His').'.xlsx';
+
+        AuditLogger::record('report.exported', $request->user()->barangay_id, $request->user()->id, 'report', null, array_filter([
+            'action' => 'export',
+            'report_type' => $reportKey,
+            'record_count' => (int) $document['total'],
+            'recipient' => trim((string) $request->query('recipient', '')) ?: null,
+            'purpose' => trim((string) $request->query('purpose', '')) ?: null,
+        ], static fn ($v) => $v !== null), $request->ip());
+
+        return response()->streamDownload(function () use ($report): void {
+            $tmp = tempnam(sys_get_temp_dir(), 'krpt');
+            $xlsx = $tmp.'.xlsx';
+            $this->writeSimpleXlsx($xlsx, $report);
+            readfile($xlsx);
+            @unlink($xlsx);
+            @unlink($tmp);
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'X-Content-Type-Options' => 'nosniff',
         ]);
+    }
+
+    /** @return array<string,mixed> */
+    private function centerFilters(Request $request, ReportsCenterService $center): array
+    {
+        $filters = $center->normalizeFilters($request->all());
+        if ($filters['date_from'] !== null && $filters['date_to'] !== null) {
+            $from = CarbonImmutable::parse($filters['date_from']);
+            $to = CarbonImmutable::parse($filters['date_to']);
+            if ($from->diffInDays($to) > self::MAX_RANGE_DAYS) {
+                throw ValidationException::withMessages([
+                    'date_to' => 'The reporting date range may not exceed 366 days.',
+                ]);
+            }
+        }
+
+        return $filters;
+    }
+
+    /**
+     * @param  array<string,mixed>  $document
+     * @return array<string,mixed>
+     */
+    private function centerXlsxReport(array $document): array
+    {
+        $columns = array_values($document['columns'] ?? []);
+        $filterItems = array_map(static fn (array $item): array => [
+            'label' => (string) ($item['label'] ?? ''),
+            'value' => (string) ($item['value'] ?? ''),
+        ], $document['filter_summary'] ?? []);
+
+        return [
+            'title' => (string) ($document['title'] ?? 'Report'),
+            'generated_at_display' => (string) ($document['generated_at'] ?? ''),
+            'as_of' => (string) ($document['report_period'] ?? ''),
+            'sections' => [
+                [
+                    'title' => 'Report details',
+                    'type' => 'metrics',
+                    'items' => array_merge([
+                        ['label' => 'Barangay', 'value' => (string) ($document['barangay']['name'] ?? '')],
+                        ['label' => 'Records', 'value' => (string) ($document['total'] ?? 0)],
+                    ], $filterItems),
+                ],
+                [
+                    'title' => (string) ($document['title'] ?? 'Report'),
+                    'columns' => array_map(static fn (array $column): string => (string) ($column['label'] ?? ''), $columns),
+                    'rows' => array_map(static function (array $row) use ($columns): array {
+                        return array_map(static fn (array $column): string => (string) ($row[$column['key'] ?? ''] ?? ''), $columns);
+                    }, $document['rows'] ?? []),
+                ],
+            ],
+            'notes' => $document['notes'] ?? [],
+        ];
+    }
+
+    public function profilingPreview(Request $request, CommunityProfilingReportService $profilingReports)
+    {
+        $reportType = (string) $request->query('report_type', 'barangay_population');
+        $allowed = collect($profilingReports->reportTypes($request->user()))->pluck('key')->all();
+        abort_unless(in_array($reportType, $allowed, true), 404);
+        $filters = $profilingReports->normalizeFilters($request->all());
+
+        $report = $profilingReports->generate($request->user(), $reportType, $filters);
+        AuditLogger::record('report.previewed', $request->user()?->barangay_id, $request->user()?->id, 'report', null, ['action' => 'preview', 'report_type' => $reportType, 'record_count' => count($report['sections'][count($report['sections']) - 1]['rows'] ?? [])], $request->ip());
+
+        return response()->json($report)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function profilingTable(Request $request, CommunityProfilingReportService $profilingReports)
+    {
+        $reportType = (string) $request->query('report_type', 'barangay_population');
+        $allowed = collect($profilingReports->reportTypes($request->user()))->pluck('key')->all();
+        abort_unless(in_array($reportType, $allowed, true), 404);
+        $filters = $profilingReports->normalizeFilters($request->all());
+        $page = max(1, (int) $request->query('report_page', 1));
+        $perPage = min(50, max(10, (int) $request->query('report_per_page', 15)));
+
+        return response()->json($profilingReports->tableData($request->user(), $reportType, $filters, $perPage, $page))
+            ->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function profilingExportExcel(Request $request, CommunityProfilingReportService $profilingReports): StreamedResponse
+    {
+        $reportType = (string) $request->query('report_type', 'barangay_population');
+        $allowed = collect($profilingReports->reportTypes($request->user()))->pluck('key')->all();
+        abort_unless(in_array($reportType, $allowed, true), 404);
+        $filters = $profilingReports->normalizeFilters($request->all());
+        $report = $profilingReports->generate($request->user(), $reportType, $filters);
+        $filename = $reportType.'-'.now()->format('Ymd-His').'.xlsx';
+        AuditLogger::record('report.exported', $request->user()->barangay_id, $request->user()->id, 'report', null, ['action' => 'export', 'report_type' => $reportType], $request->ip());
+
+        return response()->streamDownload(function () use ($report): void {
+            $tmp = tempnam(sys_get_temp_dir(), 'kbrpt');
+            $xlsx = $tmp.'.xlsx';
+            $this->writeSimpleXlsx($xlsx, $report);
+            readfile($xlsx);
+            @unlink($xlsx);
+            @unlink($tmp);
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    /** @param array<string,mixed> $report */
+    private function writeSimpleXlsx(string $path, array $report): void
+    {
+        $rows = [['Report', $report['title'] ?? 'Report'], ['Generated', $report['generated_at_display'] ?? ''], ['As of', $report['as_of'] ?? ''], []];
+        foreach (($report['sections'] ?? []) as $section) {
+            $rows[] = [$section['title'] ?? 'Section'];
+            if (($section['type'] ?? '') === 'metrics') {
+                $rows[] = ['Metric', 'Value'];
+                foreach (($section['items'] ?? []) as $item) {
+                    $rows[] = [(string) ($item['label'] ?? ''), (string) ($item['value'] ?? '')];
+                }
+            } else {
+                $rows[] = array_map(fn ($c) => (string) $c, $section['columns'] ?? []);
+                foreach (($section['rows'] ?? []) as $r) {
+                    $rows[] = array_map(fn ($c) => is_scalar($c) ? (string) $c : json_encode($c), is_array($r) ? $r : []);
+                }
+            }
+            $rows[] = [];
+        }
+        if (! empty($report['notes'])) {
+            $rows[] = ['Notes'];
+            foreach ($report['notes'] as $n) {
+                $rows[] = [(string) $n];
+            }
+        }
+
+        $zip = new \ZipArchive;
+        $zip->open($path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+        $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+        $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets></workbook>');
+        $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+        $zip->addFromString('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>');
+        $sheet = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>';
+        foreach ($rows as $rIdx => $row) {
+            $sheet .= '<row r="'.($rIdx + 1).'">';
+            foreach (array_values($row) as $cIdx => $value) {
+                $col = $this->xlsxCol($cIdx + 1);
+                $cell = $col.($rIdx + 1);
+                $raw = (string) $value;
+                if (preg_match('/^[\x00-\x20\x7F]*[=+\-@]/', $raw)) {
+                    $raw = "'".$raw;
+                }
+                $v = htmlspecialchars($raw, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $sheet .= '<c r="'.$cell.'" t="inlineStr"><is><t xml:space="preserve">'.$v.'</t></is></c>';
+            }
+            $sheet .= '</row>';
+        }
+        $sheet .= '</sheetData></worksheet>';
+        $zip->addFromString('xl/worksheets/sheet1.xml', $sheet);
+        $zip->close();
+    }
+
+    private function xlsxCol(int $n): string
+    {
+        $s = '';
+        while ($n > 0) {
+            $n--;
+            $s = chr(65 + ($n % 26)).$s;
+            $n = intdiv($n, 26);
+        }
+
+        return $s;
     }
 
     public function export(Request $request): StreamedResponse
     {
         $filters = $this->validatedFilters($request);
-
-        // The financial export contract is a fixed unavailable row. It does
-        // not need any report table data.
-        if ($filters['category'] === 'financial') {
-            $window = $this->window($filters);
-            $filename = 'barangay-reports-'.$window['date_from'].'-'.$window['date_to_inclusive'].'.csv';
-
-            return response()->streamDownload(function () use ($window): void {
-                $output = fopen('php://output', 'wb');
-                if ($output === false) {
-                    return;
-                }
-
-                fputcsv($output, ['Report', 'Metric', 'Period', 'Value'], ',', '"', '');
-                $this->writeCsvRow($output, ['Financial', 'Availability', $window['label'], 'Unavailable: no authoritative financial ledger']);
-                fclose($output);
-            }, $filename, [
-                'Content-Type' => 'text/csv; charset=UTF-8',
-                'Cache-Control' => 'private, no-store, max-age=0',
-                'X-Content-Type-Options' => 'nosniff',
-            ]);
-        }
 
         $report = $this->buildReport((int) $request->user()->barangay_id, $filters, forExport: true);
         $filename = 'barangay-reports-'.$report['window']['from'].'-'.$report['window']['to'].'.csv';
@@ -136,7 +406,18 @@ class ReportsController extends Controller
             }
 
             if ($this->includes($filters, 'financial')) {
-                $this->writeCsvRow($output, ['Financial', 'Availability', $report['window']['label'], 'Unavailable: no authoritative financial ledger']);
+                $revenue = $report['financial']['revenue'];
+                $released = $report['financial']['released'];
+                $this->writeCsvRow($output, ['Financial', 'Certificate revenue', $report['window']['label'], number_format((float) $revenue['amount'], 2, '.', '')]);
+                $this->writeCsvRow($output, ['Financial', 'Paid collections', $report['window']['label'], $revenue['paid_count']]);
+                $this->writeCsvRow($output, ['Financial', 'Waived collections', $report['window']['label'], $revenue['waived_count']]);
+                foreach ($revenue['by_certificate_type'] as $row) {
+                    $this->writeCsvRow($output, ['Financial', 'Revenue type: '.$row['label'], $report['window']['label'], number_format((float) $row['amount'], 2, '.', '')]);
+                }
+                $this->writeCsvRow($output, ['Financial', 'Released certificates', $report['window']['label'], $released['count']]);
+                foreach ($released['by_type'] as $row) {
+                    $this->writeCsvRow($output, ['Financial', 'Released type: '.$row['label'], $report['window']['label'], $row['count']]);
+                }
             }
 
             fclose($output);
@@ -283,9 +564,11 @@ class ReportsController extends Controller
                 'by_category' => $programsByCategory,
                 'attendance' => $includes('programs') ? $this->attendanceBreakdown($barangayId, $window) : [],
             ],
-            'financial' => [
-                'available' => false,
-                'message' => 'Financial reports are unavailable because the current data sources do not provide an authoritative revenue and expense ledger.',
+            'financial' => $includes('financial') ? $this->financialReport($barangayId, $window) : [
+                'available' => true,
+                'revenue' => ['amount' => 0, 'paid_count' => 0, 'waived_count' => 0, 'by_certificate_type' => [], 'trend' => []],
+                'released' => ['count' => 0, 'by_type' => [], 'trend' => [], 'basis' => ''],
+                'meaning' => '',
             ],
         ];
     }
@@ -422,6 +705,96 @@ class ReportsController extends Controller
             ->all();
     }
 
+    /**
+     * @return array<string, mixed>
+     */
+    private function financialReport(int $barangayId, array $window): array
+    {
+        $analytics = new CollectionAnalytics;
+        $period = [
+            'period' => 'range',
+            'date' => '',
+            'date_from' => $window['date_from'],
+            'date_to' => $window['date_to_inclusive'],
+            'granularity' => $window['granularity'] === 'month' ? 'month' : 'day',
+            'timezone' => self::REPORTING_TIMEZONE,
+            'boundary' => $window['boundary'],
+        ];
+
+        $base = Collection::query()
+            ->join('users as encoders', 'encoders.id', '=', 'collections.encoded_by')
+            ->leftJoin('certificate_requests', 'certificate_requests.id', '=', 'collections.certificate_request_id')
+            ->leftJoin('certificates', 'certificates.id', '=', 'certificate_requests.certificate_id')
+            ->where('encoders.barangay_id', $barangayId)
+            ->where(function ($query) use ($barangayId) {
+                $query->whereNull('collections.certificate_request_id')
+                    ->orWhere('certificate_requests.barangay_id', $barangayId);
+            });
+        $analytics->applyPeriod($base, $period);
+        $summary = $analytics->summarize($base, $period);
+
+        $releaseQuery = CertificateIssuance::query()
+            ->where('barangay_id', $barangayId)
+            ->whereNotNull('certificate_request_id')
+            ->whereHas('certificateRequest', fn ($q) => $q
+                ->where('barangay_id', $barangayId)
+                ->where('status', 'Released')
+                ->whereNotNull('released_at')
+                ->where('released_at', '>=', $window['start_utc'])
+                ->where('released_at', '<', $window['end_utc']));
+
+        $releaseBreakdown = $this->labelAndTrendBreakdown($releaseQuery, 'certificate_type', 'issued_at', true, $window);
+        // Use released_at for trend by re-querying against certificate_requests join through issuance? easier: query certificate requests directly.
+        $releasedRows = DB::table('certificate_requests as cr')
+            ->join('certificates as c', 'c.id', '=', 'cr.certificate_id')
+            ->where('cr.barangay_id', $barangayId)
+            ->where('cr.status', 'Released')
+            ->whereNotNull('cr.released_at')
+            ->where('cr.released_at', '>=', $window['start_utc'])
+            ->where('cr.released_at', '<', $window['end_utc'])
+            ->whereExists(function ($q) use ($barangayId) {
+                $q->selectRaw('1')
+                    ->from('certificate_issuances as ci')
+                    ->whereColumn('ci.certificate_request_id', 'cr.id')
+                    ->where('ci.barangay_id', $barangayId);
+            })
+            ->selectRaw('c.name as label, '.$this->bucketExpression('cr.released_at', true, $window['granularity']).' as bucket, COUNT(*) as aggregate')
+            ->groupByRaw('c.name, '.$this->bucketExpression('cr.released_at', true, $window['granularity']))
+            ->orderBy('c.name')
+            ->get();
+
+        $labels = [];
+        $counts = [];
+        foreach ($releasedRows as $row) {
+            $label = (string) $row->label;
+            $labels[$label] = ($labels[$label] ?? 0) + (int) $row->aggregate;
+            $counts[(string) $row->bucket] = ($counts[(string) $row->bucket] ?? 0) + (int) $row->aggregate;
+        }
+        $releasedByType = [];
+        foreach ($labels as $label => $count) {
+            $releasedByType[] = ['label' => $label, 'count' => $count];
+        }
+
+        return [
+            'available' => true,
+            'revenue' => [
+                'amount' => (float) ($summary['totals']['amount'] ?? 0),
+                'paid_count' => (int) ($summary['totals']['paid_count'] ?? 0),
+                'waived_count' => (int) ($summary['totals']['waived_count'] ?? 0),
+                'recorded_count' => (int) ($summary['totals']['recorded_count'] ?? 0),
+                'by_certificate_type' => array_map(fn ($r) => ['label' => $r['label'], 'amount' => (float) $r['amount'], 'count' => (int) $r['count']], $summary['by_certificate_type'] ?? []),
+                'trend' => array_map(fn ($r) => ['label' => $r['label'], 'amount' => (float) $r['amount'], 'count' => (int) $r['count']], $summary['trend'] ?? []),
+            ],
+            'released' => [
+                'count' => array_sum(array_column($releasedByType, 'count')),
+                'by_type' => $releasedByType,
+                'trend' => $this->trendFromCounts($counts, true, $window),
+                'basis' => 'Counts certificate requests with authoritative Release status and released_at timestamp, with a linked issuance record. Legacy baseline timestamps are not treated as actual historical release dates.',
+            ],
+            'meaning' => 'Revenue uses authoritative confirmed collection records (verified, not voided, not waived). Released certificates use authoritative issuance/release records.',
+        ];
+    }
+
     private function bucketExpression(string $column, bool $timestamp, string $granularity): string
     {
         $driver = DB::connection()->getDriverName();
@@ -545,5 +918,558 @@ class ReportsController extends Controller
         }, $row);
 
         fputcsv($output, $safe, ',', '"', '');
+    }
+
+    private function certificateReportFilters(Request $request): array
+    {
+        $filters = $this->validatedFilters($request);
+        $search = trim((string) $request->query('search', ''));
+        $certificateType = trim((string) $request->query('certificate_type', ''));
+        $paymentStatus = trim((string) $request->query('payment_status', 'all'));
+
+        if (! in_array($paymentStatus, ['all', 'paid', 'waived'], true)) {
+            $paymentStatus = 'all';
+        }
+
+        return $filters + [
+            'search' => $search,
+            'certificate_type' => $certificateType,
+            'payment_status' => $paymentStatus,
+        ];
+    }
+
+    private function revenueDetailQuery(int $barangayId, array $filters)
+    {
+        $window = $this->window($filters);
+        $analytics = new CollectionAnalytics;
+        $period = [
+            'period' => 'range',
+            'date' => '',
+            'date_from' => $window['date_from'],
+            'date_to' => $window['date_to_inclusive'],
+        ];
+
+        $query = Collection::query()
+            ->join('users as encoders', 'encoders.id', '=', 'collections.encoded_by')
+            ->join('certificate_requests as cr', 'cr.id', '=', 'collections.certificate_request_id')
+            ->join('certificates as c', 'c.id', '=', 'cr.certificate_id')
+            ->leftJoin('residents as r', 'r.id', '=', 'cr.resident_id')
+            ->where('encoders.barangay_id', $barangayId)
+            ->where('cr.barangay_id', $barangayId)
+            ->where('collections.status', 'Verified')
+            ->whereNull('collections.void_reason');
+        $analytics->applyPeriod($query, $period);
+
+        if (($filters['payment_status'] ?? 'all') === 'paid') {
+            $query->where('collections.is_waived', false);
+        } elseif (($filters['payment_status'] ?? 'all') === 'waived') {
+            $query->where('collections.is_waived', true);
+        }
+
+        if (($filters['certificate_type'] ?? '') !== '') {
+            $query->where('c.name', $filters['certificate_type']);
+        }
+
+        $search = trim((string) ($filters['search'] ?? ''));
+        if ($search !== '') {
+            $tokens = collect(preg_split('/\s+/', $search) ?: [])
+                ->map(fn ($t) => str_replace(['%', '_'], '', trim((string) $t)))
+                ->filter(fn ($t) => $t !== '')
+                ->values();
+            foreach ($tokens as $token) {
+                $term = '%'.$token.'%';
+                $query->where(function ($q) use ($term) {
+                    $q->where('cr.reference', 'like', $term)
+                        ->orWhere('c.name', 'like', $term)
+                        ->orWhere('collections.or_number', 'like', $term)
+                        ->orWhere('r.first_name', 'like', $term)
+                        ->orWhere('r.middle_name', 'like', $term)
+                        ->orWhere('r.last_name', 'like', $term)
+                        ->orWhere('r.suffix', 'like', $term);
+                });
+            }
+        }
+
+        return $query->select([
+            'collections.id as collection_id',
+            'collections.collection_date',
+            'collections.amount',
+            'collections.or_number',
+            'collections.is_waived',
+            'collections.status',
+            'cr.id as certificate_request_id',
+            'cr.reference',
+            'cr.status as request_status',
+            'cr.released_at',
+            'c.name as certificate_type',
+            'r.first_name',
+            'r.middle_name',
+            'r.last_name',
+            'r.suffix',
+        ]);
+    }
+
+    private function releasedDetailQuery(int $barangayId, array $filters)
+    {
+        $window = $this->window($filters);
+        $query = DB::table('certificate_requests as cr')
+            ->join('certificates as c', 'c.id', '=', 'cr.certificate_id')
+            ->leftJoin('residents as r', 'r.id', '=', 'cr.resident_id')
+            ->join('certificate_issuances as ci', function ($join) use ($barangayId) {
+                $join->on('ci.certificate_request_id', '=', 'cr.id')
+                    ->where('ci.barangay_id', '=', $barangayId);
+            })
+            ->leftJoin('collections as col', 'col.id', '=', 'cr.collection_id')
+            ->where('cr.barangay_id', $barangayId)
+            ->where('cr.status', 'Released')
+            ->whereNotNull('cr.released_at')
+            ->where('cr.released_at', '>=', $window['start_utc'])
+            ->where('cr.released_at', '<', $window['end_utc']);
+
+        if (($filters['certificate_type'] ?? '') !== '') {
+            $query->where('c.name', $filters['certificate_type']);
+        }
+
+        $search = trim((string) ($filters['search'] ?? ''));
+        if ($search !== '') {
+            $tokens = collect(preg_split('/\s+/', $search) ?: [])
+                ->map(fn ($t) => str_replace(['%', '_'], '', trim((string) $t)))
+                ->filter(fn ($t) => $t !== '')
+                ->values();
+            foreach ($tokens as $token) {
+                $term = '%'.$token.'%';
+                $query->where(function ($q) use ($term) {
+                    $q->where('cr.reference', 'like', $term)
+                        ->orWhere('c.name', 'like', $term)
+                        ->orWhere('col.or_number', 'like', $term)
+                        ->orWhere('r.first_name', 'like', $term)
+                        ->orWhere('r.middle_name', 'like', $term)
+                        ->orWhere('r.last_name', 'like', $term)
+                        ->orWhere('r.suffix', 'like', $term);
+                });
+            }
+        }
+
+        return $query->select([
+            'cr.id as certificate_request_id',
+            'cr.reference',
+            'cr.submitted_at',
+            'cr.released_at',
+            'cr.status',
+            'cr.fee',
+            'cr.is_waived',
+            'c.name as certificate_type',
+            'r.first_name',
+            'r.middle_name',
+            'r.last_name',
+            'r.suffix',
+            'col.or_number',
+            'col.amount as collection_amount',
+            'col.status as collection_status',
+            'col.is_waived as collection_is_waived',
+            'ci.id as issuance_id',
+            'ci.reference as issuance_reference',
+        ])->distinct();
+    }
+
+    private function residentNameFromRow($row): string
+    {
+        return trim(implode(' ', array_filter([
+            $row->first_name ?? null,
+            $row->middle_name ?? null,
+            $row->last_name ?? null,
+            $row->suffix ?? null,
+        ])));
+    }
+
+    private function formatDate($value): string
+    {
+        if (! $value) {
+            return '';
+        }
+        try {
+            return CarbonImmutable::parse($value)->timezone(self::REPORTING_TIMEZONE)->format('M j, Y');
+        } catch (\Throwable $e) {
+            return (string) $value;
+        }
+    }
+
+    private function formatDateTime($value): string
+    {
+        if (! $value) {
+            return '';
+        }
+        try {
+            return CarbonImmutable::parse($value)->timezone(self::REPORTING_TIMEZONE)->format('M j, Y g:i A');
+        } catch (\Throwable $e) {
+            return (string) $value;
+        }
+    }
+
+    private function revenueReportPayload(Request $request): array
+    {
+        $filters = $this->certificateReportFilters($request);
+        $window = $this->window($filters);
+        $rows = $this->revenueDetailQuery((int) $request->user()->barangay_id, $filters)
+            ->orderByDesc('collections.collection_date')
+            ->orderByDesc('collections.id')
+            ->limit(self::CERTIFICATE_REPORT_MAX_ROWS)
+            ->get();
+        $totalAmount = (float) $rows->sum(fn ($r) => (bool) $r->is_waived ? 0.0 : (float) $r->amount);
+        $tableRows = $rows->map(fn ($r) => [
+            $r->reference ?? '',
+            $this->residentNameFromRow($r),
+            $r->certificate_type ?? '',
+            number_format((float) $r->amount, 2, '.', ''),
+            $r->is_waived ? 'Waived' : 'Paid',
+            $this->formatDate($r->collection_date),
+            $r->or_number ?? '',
+            $r->request_status ?? '',
+        ])->all();
+
+        return [
+            'report_key' => 'certificate_revenue',
+            'title' => 'Certificate Revenue Report',
+            'generated_at' => now()->timezone(self::REPORTING_TIMEZONE)->toIso8601String(),
+            'generated_at_display' => now()->timezone(self::REPORTING_TIMEZONE)->format('F j, Y g:i A'),
+            'as_of' => now()->timezone(self::REPORTING_TIMEZONE)->format('F j, Y'),
+            'filters' => $filters + ['date_from' => $window['date_from'], 'date_to_inclusive' => $window['date_to_inclusive'], 'paper_size' => $request->query('paper_size', 'A4'), 'orientation' => $request->query('orientation', 'landscape')],
+            'barangay' => $this->barangayReportInfo((int) $request->user()->barangay_id),
+            'signatories' => $this->reportSignatories(),
+            'sections' => [[
+                'type' => 'table',
+                'title' => 'Certificate Revenue Transactions',
+                'columns' => ['Reference No.', 'Applicant/Resident', 'Certificate Type', 'Confirmed Amount', 'Payment Status', 'Confirmation Date', 'OR Number', 'Request Status'],
+                'rows' => $tableRows,
+            ]],
+            'notes' => [
+                'Authoritative confirmed payment records only: verified and not voided. Waived records may be listed for audit under the selected filter but are excluded from confirmed revenue totals.',
+                'Period: '.$window['label'].' ('.self::REPORTING_TIMEZONE.').',
+                'Total confirmed amount: PHP '.number_format($totalAmount, 2).'. Total records: '.count($tableRows).'.',
+                count($tableRows) >= self::CERTIFICATE_REPORT_MAX_ROWS ? 'Export/preview limited to first '.self::CERTIFICATE_REPORT_MAX_ROWS.' matching rows; narrow filters for complete output.' : 'All matching records included.',
+            ],
+            'meta' => ['total_amount' => $totalAmount, 'total_rows' => count($tableRows)],
+        ];
+    }
+
+    private function releasedReportPayload(Request $request): array
+    {
+        $filters = $this->certificateReportFilters($request);
+        $window = $this->window($filters);
+        $rows = $this->releasedDetailQuery((int) $request->user()->barangay_id, $filters)
+            ->orderByDesc('cr.released_at')
+            ->orderByDesc('cr.id')
+            ->limit(self::CERTIFICATE_REPORT_MAX_ROWS)
+            ->get();
+
+        $tableRows = $rows->map(fn ($r) => [
+            $r->reference ?? '',
+            $this->residentNameFromRow($r),
+            $r->certificate_type ?? '',
+            $this->formatDate($r->submitted_at),
+            $this->formatDateTime($r->released_at),
+            number_format((float) ($r->collection_amount ?? $r->fee ?? 0), 2, '.', ''),
+            ($r->collection_is_waived ?? $r->is_waived) ? 'Waived' : (($r->collection_status === 'Verified') ? 'Paid' : ($r->collection_status ?? 'Unpaid/Not recorded')),
+            $r->or_number ?? '',
+        ])->all();
+
+        return [
+            'report_key' => 'released_certificates',
+            'title' => 'Released Certificates Report',
+            'generated_at' => now()->timezone(self::REPORTING_TIMEZONE)->toIso8601String(),
+            'generated_at_display' => now()->timezone(self::REPORTING_TIMEZONE)->format('F j, Y g:i A'),
+            'as_of' => now()->timezone(self::REPORTING_TIMEZONE)->format('F j, Y'),
+            'filters' => $filters + ['date_from' => $window['date_from'], 'date_to_inclusive' => $window['date_to_inclusive'], 'paper_size' => $request->query('paper_size', 'A4'), 'orientation' => $request->query('orientation', 'landscape')],
+            'barangay' => $this->barangayReportInfo((int) $request->user()->barangay_id),
+            'signatories' => $this->reportSignatories(),
+            'sections' => [[
+                'type' => 'table',
+                'title' => 'Released Certificates Master List',
+                'columns' => ['Reference No.', 'Applicant/Resident', 'Certificate Type', 'Date Requested', 'Date Released', 'Payment Amount', 'Payment Status', 'OR Number'],
+                'rows' => $tableRows,
+            ]],
+            'notes' => [
+                'Authoritative release records only: certificate request status Released, non-null released_at, barangay-scoped, linked issuance exists. Legacy baseline timestamps are not treated as actual historical release dates.',
+                'Period: '.$window['label'].' ('.self::REPORTING_TIMEZONE.').',
+                'Total released records: '.count($tableRows).'.',
+                count($tableRows) >= self::CERTIFICATE_REPORT_MAX_ROWS ? 'Export/preview limited to first '.self::CERTIFICATE_REPORT_MAX_ROWS.' matching rows; narrow filters for complete output.' : 'All matching records included.',
+            ],
+            'meta' => ['total_rows' => count($tableRows)],
+        ];
+    }
+
+    private function barangayReportInfo(int $barangayId): array
+    {
+        $b = DB::table('barangays')->where('id', $barangayId)->first(['name', 'city_municipality', 'province', 'barangay_logo_path', 'city_logo_path']);
+
+        return [
+            'name' => $b->name ?? 'Barangay',
+            'municipality' => $b->city_municipality ?? '',
+            'province' => $b->province ?? '',
+            'barangay_logo_url' => ! empty($b->barangay_logo_path) ? '/storage/'.ltrim((string) $b->barangay_logo_path, '/') : null,
+            'city_logo_url' => ! empty($b->city_logo_path) ? '/storage/'.ltrim((string) $b->city_logo_path, '/') : null,
+        ];
+    }
+
+    private function reportSignatories(): array
+    {
+        $configured = config('reports.signatories', []);
+        if (is_array($configured) && $configured !== []) {
+            return $configured;
+        }
+
+        return [
+            ['role' => 'Prepared by', 'name' => '', 'position' => 'Authorized Staff'],
+            ['role' => 'Certified correct by', 'name' => '', 'position' => 'Punong Barangay / Authorized Signatory'],
+        ];
+    }
+
+    public function revenueDetails(Request $request)
+    {
+        $filters = $this->certificateReportFilters($request);
+
+        return response()->json($this->revenueDetailsPayload($request, $filters))
+            ->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function releasedDetails(Request $request)
+    {
+        $filters = $this->certificateReportFilters($request);
+
+        return response()->json($this->releasedDetailsPayload($request, $filters))
+            ->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function revenuePreview(Request $request)
+    {
+        $payload = $this->revenueReportPayload($request);
+
+        return response()->json($payload)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function releasedPreview(Request $request)
+    {
+        $payload = $this->releasedReportPayload($request);
+
+        return response()->json($payload)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function revenueExportExcel(Request $request): StreamedResponse
+    {
+        $report = $this->revenueReportPayload($request);
+        $filename = 'certificate-revenue-'.$report['filters']['date_from'].'-'.$report['filters']['date_to_inclusive'].'.xlsx';
+
+        return $this->xlsxDownload($filename, $report);
+    }
+
+    public function releasedExportExcel(Request $request): StreamedResponse
+    {
+        $report = $this->releasedReportPayload($request);
+        $filename = 'released-certificates-'.$report['filters']['date_from'].'-'.$report['filters']['date_to_inclusive'].'.xlsx';
+
+        return $this->xlsxDownload($filename, $report);
+    }
+
+    private function xlsxDownload(string $filename, array $report): StreamedResponse
+    {
+        return response()->streamDownload(function () use ($report): void {
+            $tmp = tempnam(sys_get_temp_dir(), 'kbrpt');
+            $xlsx = $tmp.'.xlsx';
+            $this->writeSimpleXlsx($xlsx, $report);
+            readfile($xlsx);
+            @unlink($xlsx);
+            @unlink($tmp);
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    private function findReleasedRequestForAdmin(Request $request, CertificateRequest $certificateRequest): CertificateRequest
+    {
+        $admin = $request->user();
+        abort_unless($admin && $admin->barangay_id && $certificateRequest->barangay_id === $admin->barangay_id, 404);
+        abort_unless($certificateRequest->status === 'Released' && $certificateRequest->released_at !== null, 404);
+        $hasIssuance = CertificateIssuance::query()
+            ->where('barangay_id', $admin->barangay_id)
+            ->where('certificate_request_id', $certificateRequest->id)
+            ->exists();
+        abort_unless($hasIssuance, 404);
+
+        return $certificateRequest->loadMissing(['certificate:id,name,code', 'resident:id,first_name,middle_name,last_name,suffix,resident_number', 'collection']);
+    }
+
+    public function releasedCertificateView(Request $request, CertificateRequest $certificateRequest)
+    {
+        $record = $this->findReleasedRequestForAdmin($request, $certificateRequest);
+        $issuance = CertificateIssuance::query()->where('certificate_request_id', $record->id)->where('barangay_id', $record->barangay_id)->latest('issued_at')->first();
+        $this->auditReportAction($request, 'admin.reports.released_certificate.viewed', $record->id, ['issuance_id' => $issuance?->id]);
+
+        return response()->json([
+            'request' => $this->releasedRequestPayload($record, $issuance),
+            'certificate' => $issuance ? [
+                'id' => $issuance->id,
+                'reference' => $issuance->reference,
+                'control_no' => $issuance->control_no,
+                'certificate_type' => $issuance->certificate_type,
+                'issued_at' => $this->formatDateTime($issuance->issued_at),
+                'resident_name' => $issuance->resident_name,
+                'resident_number' => $issuance->resident_number,
+                'purok' => $issuance->purok,
+                'fee' => (float) $issuance->fee,
+                'status' => $issuance->status,
+                'has_pdf_snapshot' => is_string($issuance->details['pdf_path'] ?? null),
+            ] : null,
+        ])->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function releasedCertificateReprint(Request $request, CertificateRequest $certificateRequest)
+    {
+        $record = $this->findReleasedRequestForAdmin($request, $certificateRequest);
+        $issuance = CertificateIssuance::query()->where('certificate_request_id', $record->id)->where('barangay_id', $record->barangay_id)->latest('issued_at')->firstOrFail();
+        $this->auditReportAction($request, 'admin.reports.released_certificate.reprint', $record->id, ['issuance_id' => $issuance->id, 'mode' => 'read_only_reprint']);
+
+        return app(CertificateController::class)->reprint($request, $issuance);
+    }
+
+    public function releasedCertificatePdf(Request $request, CertificateRequest $certificateRequest)
+    {
+        $record = $this->findReleasedRequestForAdmin($request, $certificateRequest);
+        $issuance = CertificateIssuance::query()->where('certificate_request_id', $record->id)->where('barangay_id', $record->barangay_id)->latest('issued_at')->firstOrFail();
+        $this->auditReportAction($request, 'admin.reports.released_certificate.pdf_downloaded', $record->id, ['issuance_id' => $issuance->id]);
+
+        return app(CertificateController::class)->reprint($request, $issuance);
+    }
+
+    public function releasedCertificatePayment(Request $request, CertificateRequest $certificateRequest)
+    {
+        $record = $this->findReleasedRequestForAdmin($request, $certificateRequest);
+        $collection = $record->collection;
+        $this->auditReportAction($request, 'admin.reports.released_certificate.payment_viewed', $record->id, ['collection_id' => $collection?->id]);
+
+        return response()->json([
+            'request_reference' => $record->reference,
+            'payment' => $collection ? [
+                'id' => $collection->id,
+                'collection_date' => $this->formatDate($collection->collection_date),
+                'collection_type' => $collection->collection_type,
+                'amount' => (float) $collection->amount,
+                'or_number' => $collection->or_number,
+                'payee_name' => $collection->payee_name,
+                'is_waived' => (bool) $collection->is_waived,
+                'waive_reason' => $collection->waive_reason,
+                'status' => $collection->status,
+                'verified_at' => $this->formatDateTime($collection->verified_at),
+                'void_reason' => $collection->void_reason,
+            ] : null,
+            'payment_status' => $collection ? ($collection->is_waived ? 'Waived' : ($collection->status === 'Verified' ? 'Paid' : $collection->status)) : 'No payment record',
+        ])->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function releasedCertificateStatusHistory(Request $request, CertificateRequest $certificateRequest)
+    {
+        $record = $this->findReleasedRequestForAdmin($request, $certificateRequest);
+        $rows = CertificateRequestStatusHistory::query()
+            ->with('actor:id,name')
+            ->where('certificate_request_id', $record->id)
+            ->where('barangay_id', $record->barangay_id)
+            ->orderBy('changed_at')->orderBy('id')->get();
+        $this->auditReportAction($request, 'admin.reports.released_certificate.status_history_viewed', $record->id, ['count' => $rows->count()]);
+        if ($rows->isEmpty()) {
+            $rows = collect([(object) [
+                'previous_status' => null, 'new_status' => $record->status, 'action' => 'created',
+                'changed_at' => $record->submitted_at ?? $record->created_at, 'actor' => null,
+                'actor_role' => null, 'source' => 'system', 'remarks' => null,
+            ]]);
+        }
+
+        return response()->json([
+            'request_reference' => $record->reference,
+            'status_history' => $rows->map(function ($h) {
+                $isModel = $h instanceof CertificateRequestStatusHistory;
+                $action = $isModel ? $h->action : ($h->action ?? null);
+
+                return [
+                    'previous_status' => $isModel ? $h->previous_status : $h->previous_status,
+                    'new_status' => $isModel ? $h->new_status : $h->new_status,
+                    'action' => $action,
+                    'changed_at' => $this->formatDateTime($isModel ? $h->changed_at : $h->changed_at),
+                    'remarks' => $action === 'no_derogatory_review_updated' ? null : ($isModel ? $h->remarks : $h->remarks),
+                ];
+            })->values()->all(),
+        ])->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    private function releasedRequestPayload(CertificateRequest $record, ?CertificateIssuance $issuance): array
+    {
+        return [
+            'id' => $record->id,
+            'reference' => $record->reference,
+            'certificate_type' => $record->certificate?->name,
+            'resident_name' => $record->resident?->full_name,
+            'resident_number' => $record->resident?->resident_number,
+            'submitted_at' => $this->formatDate($record->submitted_at),
+            'released_at' => $this->formatDateTime($record->released_at),
+            'status' => $record->status,
+            'fee' => (float) $record->fee,
+            'or_number' => $record->collection?->or_number ?? $record->or_number,
+            'payment_status' => $record->collection ? ($record->collection->is_waived ? 'Waived' : ($record->collection->status === 'Verified' ? 'Paid' : $record->collection->status)) : ($record->is_waived ? 'Waived' : 'No payment record'),
+            'issuance_reference' => $issuance?->reference,
+        ];
+    }
+
+    private function revenueDetailsPayload(Request $request, array $filters): array
+    {
+        $paginator = $this->revenueDetailQuery((int) $request->user()->barangay_id, $filters)
+            ->orderByDesc('collections.collection_date')
+            ->orderByDesc('collections.id')
+            ->paginate(15, ['*'], 'revenue_page')
+            ->withQueryString()
+            ->through(fn ($r) => [
+                'id' => $r->collection_id,
+                'reference' => $r->reference ?? '',
+                'resident_name' => $this->residentNameFromRow($r),
+                'certificate_type' => $r->certificate_type ?? '',
+                'amount' => (float) $r->amount,
+                'payment_status' => $r->is_waived ? 'Waived' : 'Paid',
+                'confirmation_date' => $this->formatDate($r->collection_date),
+                'or_number' => $r->or_number ?? '',
+                'request_status' => $r->request_status ?? '',
+            ]);
+
+        return ['paginator' => $paginator];
+    }
+
+    private function releasedDetailsPayload(Request $request, array $filters): array
+    {
+        $paginator = $this->releasedDetailQuery((int) $request->user()->barangay_id, $filters)
+            ->orderByDesc('cr.released_at')
+            ->orderByDesc('cr.id')
+            ->paginate(15, ['*'], 'released_page')
+            ->withQueryString()
+            ->through(fn ($r) => [
+                'id' => $r->certificate_request_id,
+                'reference' => $r->reference ?? '',
+                'resident_name' => $this->residentNameFromRow($r),
+                'certificate_type' => $r->certificate_type ?? '',
+                'date_requested' => $this->formatDate($r->submitted_at),
+                'date_released' => $this->formatDateTime($r->released_at),
+                'payment_amount' => (float) ($r->collection_amount ?? $r->fee ?? 0),
+                'payment_status' => ($r->collection_is_waived ?? $r->is_waived) ? 'Waived' : (($r->collection_status === 'Verified') ? 'Paid' : ($r->collection_status ?? 'Unpaid/Not recorded')),
+                'or_number' => $r->or_number ?? '',
+                'issuance_id' => $r->issuance_id,
+            ]);
+
+        return ['paginator' => $paginator];
+    }
+
+    private function auditReportAction(Request $request, string $action, int $recordId, array $metadata = []): void
+    {
+        try {
+            AuditLogger::record($action, $request->user()?->barangay_id, $request->user()?->id, 'certificate_request', $recordId, $metadata, $request->ip());
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 }

@@ -34,13 +34,18 @@ class Allocation extends Model
 
     protected $fillable = [
         'fiscal_year',
+        'annual_budget_id',
+        'fund_source_id',
         'name',
         'fund_type',
+        'mandatory_fund_code',
         'category',
         'source',
         'amount_approved',
+        'attributed_amount',
         'reference_no',
         'status',
+        'is_assistance',
         'created_by',
     ];
 
@@ -49,6 +54,8 @@ class Allocation extends Model
         return [
             'fiscal_year' => 'integer',
             'amount_approved' => 'decimal:2',
+            'attributed_amount' => 'decimal:2',
+            'is_assistance' => 'boolean',
         ];
     }
 
@@ -58,6 +65,16 @@ class Allocation extends Model
     public function createdBy(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public function annualBudget(): BelongsTo
+    {
+        return $this->belongsTo(AnnualBudget::class);
+    }
+
+    public function fundSource(): BelongsTo
+    {
+        return $this->belongsTo(FinancialFundSource::class, 'fund_source_id');
     }
 
     /**

@@ -41,7 +41,7 @@ class AdminResidentTabsTest extends TestCase
         $this->otherPurok = $this->createPurok($this->other, 'Purok 2');
     }
 
-    public function test_all_residents_requires_an_active_account_and_approved_association_and_overlaps_admin_source(): void
+    public function test_all_residents_includes_eligible_official_active_residents_including_without_portal_accounts_and_overlaps_admin_source(): void
     {
         $qualifying = $this->createResident($this->barangay, $this->purok, [
             'mobile' => '09181000001',
@@ -68,9 +68,11 @@ class AdminResidentTabsTest extends TestCase
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->component('Admin/Residents')
-                ->where('allResidents.total', 3)
-                ->has('allResidents.data', 3)
-                ->where('allResidents.data.0.id', $qualifying->id));
+                ->where('allResidents.total', 4)
+                ->has('allResidents.data', 4)
+                ->where('allResidents.data.0.id', $qualifying->id)
+                ->where('allResidents.data.1.id', $adminAdded->id)
+                ->where('allResidents.data.2.id', $withoutAccount->id));
 
         $this->actingAs($admin)
             ->get('/admin/residents', $this->partialHeaders('addedByAdmin'))
@@ -88,11 +90,12 @@ class AdminResidentTabsTest extends TestCase
                 ->where('rejectedRegistrations.total', 0));
     }
 
-    public function test_all_residents_does_not_accept_a_legacy_claim_as_account_qualification(): void
+    public function test_all_residents_includes_active_official_resident_even_without_account_or_approved_registration_link(): void
     {
         $resident = $this->createResident($this->barangay, $this->purok, [
             'mobile' => '09181000005',
         ]);
+        $resident->account()->delete();
         $resident->registration()->update(['status' => 'pending']);
         $resident->forceFill(['email_verified_at' => null])->save();
         DB::table('resident_claims')->insert([
@@ -108,11 +111,18 @@ class AdminResidentTabsTest extends TestCase
 
         $admin = $this->createStaff($this->barangay, 'admin');
 
-        $this->actingAs($admin)
+        $response = $this->actingAs($admin)
             ->get('/admin/residents')
-            ->assertOk()
-            ->assertInertia(fn ($page) => $page
-                ->where('allResidents.total', 1));
+            ->assertOk();
+
+        $response->assertInertia(fn ($page) => $page
+            ->where('allResidents.total', 2));
+
+        $rows = $response->original->getData()['page']['props']['allResidents']['data'];
+        $row = collect($rows)->firstWhere('id', $resident->id);
+
+        $this->assertNotNull($row);
+        $this->assertFalse($row['accountActive']);
     }
 
     public function test_online_accounts_preserves_registration_status_models_and_barangay_scope(): void

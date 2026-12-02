@@ -4,9 +4,13 @@ namespace Tests\Feature;
 
 use App\Models\Barangay;
 use App\Models\Certificate;
+use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
+use App\Models\Collection;
 use App\Models\Purok;
 use App\Models\Resident;
+use App\Models\ResidentInboxNotification;
 use App\Support\AssistantSystemKnowledge;
 use App\Support\CertificateRequestDetails;
 use Illuminate\Database\Schema\Blueprint;
@@ -522,7 +526,7 @@ class ResidentCertificateRequestTest extends TestCase
         $this->assertSame(0, CertificateRequest::query()->count());
     }
 
-    public function test_request_details_and_admin_note_are_exposed_to_the_owner(): void
+    public function test_request_details_are_exposed_without_internal_admin_notes(): void
     {
         $request = $this->createCertificateRequest(
             $this->resident,
@@ -546,7 +550,9 @@ class ResidentCertificateRequestTest extends TestCase
                 ->where('requests.data.0.additionalDetails', 'Please expedite.')
                 ->where('requests.data.0.details.0.label', 'Years of Residency')
                 ->where('requests.data.0.details.0.value', '7')
-                ->where('requests.data.0.adminNote', 'Bring a valid ID.'));
+                ->where('requests.data.0.feeAssessmentState', null)
+                ->where('requests.data.0.feeAssessmentLabel', 'To be assessed')
+                ->missing('requests.data.0.adminNote'));
     }
 
     public function test_legacy_plain_text_additional_details_remain_readable(): void
@@ -586,6 +592,127 @@ class ResidentCertificateRequestTest extends TestCase
         $this->assertSame('Not specified', $certificates[$unspecified->name]['fee_label']);
         $this->assertSame(0.0, (float) $certificates[$free->name]['fee_php']);
         $this->assertNull($certificates[$unspecified->name]['fee_php']);
+    }
+
+    public function test_pending_request_can_be_cancelled_by_its_owner_once(): void
+    {
+        $request = $this->createCertificateRequest($this->resident, $this->certificate, [
+            'admin_note' => 'Internal follow-up note.',
+        ]);
+
+        $this->withSession(['resident_id' => $this->resident->id])
+            ->post('/resident/certificates/'.$request->id.'/cancel')
+            ->assertRedirect(route('resident.certificates'))
+            ->assertSessionHas('success');
+
+        $fresh = $request->refresh();
+
+        $this->assertSame('Cancelled', $fresh->status);
+        $this->assertNotNull($fresh->cancelled_at);
+        $this->assertSame($this->resident->id, (int) $fresh->cancelled_by_resident_id);
+        $this->assertSame('Internal follow-up note.', $fresh->admin_note);
+        $this->assertDatabaseHas('certificate_request_status_histories', [
+            'certificate_request_id' => $request->id,
+            'action' => 'resident_cancelled',
+            'source' => 'resident',
+            'new_status' => 'Cancelled',
+        ]);
+        $this->assertDatabaseHas('resident_notifications', [
+            'resident_id' => $this->resident->id,
+            'title' => 'Certificate request cancelled',
+        ]);
+        $this->assertSame(1, ResidentInboxNotification::query()
+            ->where('resident_id', $this->resident->id)
+            ->where('title', 'Certificate request cancelled')
+            ->count());
+
+        $message = ResidentInboxNotification::query()
+            ->where('resident_id', $this->resident->id)
+            ->where('title', 'Certificate request cancelled')
+            ->value('message');
+
+        $this->assertStringNotContainsString('Internal follow-up note.', (string) $message);
+
+        $this->withSession(['resident_id' => $this->resident->id])
+            ->post('/resident/certificates/'.$request->id.'/cancel')
+            ->assertRedirect(route('resident.certificates'))
+            ->assertSessionHas('success');
+
+        $this->assertSame(1, ResidentInboxNotification::query()
+            ->where('resident_id', $this->resident->id)
+            ->where('title', 'Certificate request cancelled')
+            ->count());
+        $this->assertSame(1, CertificateRequestStatusHistory::query()
+            ->where('certificate_request_id', $request->id)
+            ->where('action', 'resident_cancelled')
+            ->count());
+    }
+
+    public function test_request_with_payment_or_issuance_cannot_be_cancelled_by_the_resident(): void
+    {
+        $paid = $this->createCertificateRequest($this->resident, $this->certificate);
+        $admin = $this->createStaff($this->barangay, 'admin');
+
+        Collection::create([
+            'collection_date' => now()->toDateString(),
+            'collection_type' => $this->certificate->name,
+            'amount' => 50,
+            'or_number' => 'OR-CANCEL-1',
+            'payee_name' => $this->resident->full_name,
+            'certificate_request_id' => $paid->id,
+            'status' => 'Verified',
+            'encoded_by' => $admin->id,
+            'verified_by' => $admin->id,
+            'verified_at' => now(),
+        ]);
+        $paid->update(['collection_id' => Collection::query()->where('certificate_request_id', $paid->id)->value('id')]);
+
+        $this->withSession(['resident_id' => $this->resident->id])
+            ->from(route('resident.certificates'))
+            ->post('/resident/certificates/'.$paid->id.'/cancel')
+            ->assertRedirect(route('resident.certificates'))
+            ->assertSessionHasErrors('certificate_request_id');
+
+        $this->assertSame('Pending', $paid->fresh()->status);
+        $this->assertNull($paid->fresh()->cancelled_at);
+
+        $issued = $this->createCertificateRequest($this->resident, $this->certificate);
+
+        CertificateIssuance::create([
+            'barangay_id' => $this->barangay->id,
+            'certificate_request_id' => $issued->id,
+            'resident_id' => $this->resident->id,
+            'certificate_type' => $this->certificate->name,
+            'resident_name' => $this->resident->full_name,
+            'purok' => 'Purok 1',
+            'fee' => 50,
+            'issued_by' => $admin->id,
+            'issued_at' => now(),
+            'reference' => 'ISS-CANCEL-1',
+        ]);
+
+        $this->withSession(['resident_id' => $this->resident->id])
+            ->from(route('resident.certificates'))
+            ->post('/resident/certificates/'.$issued->id.'/cancel')
+            ->assertRedirect(route('resident.certificates'))
+            ->assertSessionHasErrors('certificate_request_id');
+
+        $this->assertSame('Pending', $issued->fresh()->status);
+        $this->assertNull($issued->fresh()->cancelled_at);
+    }
+
+    public function test_resident_cannot_cancel_another_residents_request(): void
+    {
+        $otherResident = $this->createResident($this->barangay, $this->purok, [
+            'mobile' => '09170000999',
+        ]);
+        $request = $this->createCertificateRequest($otherResident, $this->certificate);
+
+        $this->withSession(['resident_id' => $this->resident->id])
+            ->post('/resident/certificates/'.$request->id.'/cancel')
+            ->assertNotFound();
+
+        $this->assertSame('Pending', $request->fresh()->status);
     }
 
     public function test_fee_migration_up_is_nullable_without_default_and_down_blocks_null_rollback(): void

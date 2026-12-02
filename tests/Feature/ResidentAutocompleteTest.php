@@ -27,7 +27,7 @@ class ResidentAutocompleteTest extends TestCase
         $this->getJson('/admin/residents/search?q=Ju')->assertUnauthorized();
         $barangay = $this->createBarangay('One', 'ONE');
         $staff = $this->createStaff($barangay, 'clerk', ['status' => 'inactive']);
-        $this->actingAs($staff)->getJson('/admin/residents/search?q=Ju')->assertForbidden();
+        $this->actingAs($staff)->getJson('/admin/residents/search?q=Ju')->assertUnauthorized();
     }
 
     public function test_short_terms_do_not_query_the_resident_masterlist(): void
@@ -73,6 +73,12 @@ class ResidentAutocompleteTest extends TestCase
         });
         $response = $this->actingAs($staff)->getJson('/admin/residents/search?q=Ju')
             ->assertOk()->assertJsonCount(5, 'residents')
+            ->assertJsonStructure(['residents' => [[
+                'id', 'resident_number', 'full_name', 'purok', 'address_line',
+                'household_id', 'household_code', 'family_id', 'family_code',
+                'family_name', 'family_head', 'family_relationship',
+                'birthdate', 'age', 'sex', 'civil_status',
+            ]]])
             ->assertJsonPath('residents.0.full_name', 'Juan Reyes Santos0 Jr.')
             ->assertJsonPath('residents.0.purok', 'Purok 1')
             ->assertJsonPath('residents.0.birthdate', '1990-01-01')

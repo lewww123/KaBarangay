@@ -2,22 +2,22 @@ import { usePage } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 import {
     BarChart3,
+    Banknote,
     Building2,
     ClipboardList,
     FileBarChart,
+    HandCoins,
     LayoutDashboard,
     Network,
     Phone,
     Settings,
     UserCog,
     Users,
+    Wallet,
+    type LucideIcon,
 } from 'lucide-react';
 
-import DeskLayout, {
-    DeskNavGroup,
-    DeskNavLink,
-    DeskSubNavLink,
-} from '@/layouts/DeskLayout';
+import DeskLayout, { DeskNavGroup, DeskNavLink } from '@/layouts/DeskLayout';
 
 type AdminPage =
     | 'overview'
@@ -29,6 +29,7 @@ type AdminPage =
     | 'certificates'
     | 'staff'
     | 'population'
+    | 'record-verification'
     | 'audit-log'
     | 'reports'
     | 'financial-disclosure-allocation'
@@ -48,26 +49,31 @@ const financialDisclosureLinks: {
     id: AdminPage;
     href: string;
     label: string;
+    icon: LucideIcon;
 }[] = [
     {
         id: 'financial-disclosure-allocation',
         href: '/admin/financial-disclosure/allocations',
         label: 'Allocation',
+        icon: Wallet,
     },
     {
         id: 'financial-disclosure-collection',
         href: '/admin/financial-disclosure/collections',
         label: 'Collection',
+        icon: HandCoins,
     },
     {
         id: 'financial-disclosure-disbursement',
         href: '/admin/financial-disclosure/disbursements',
         label: 'Disbursement',
+        icon: Banknote,
     },
     {
         id: 'financial-disclosure-status-reports',
         href: '/admin/financial-disclosure/status-reports',
         label: 'Status & Reports',
+        icon: BarChart3,
     },
 ];
 
@@ -144,9 +150,10 @@ export default function AdminLayout({ children, active }: AdminLayoutProps) {
 
                     <DeskNavGroup label="Financial Disclosure">
                         {financialDisclosureLinks.map((item) => (
-                            <DeskSubNavLink
+                            <DeskNavLink
                                 key={item.id}
                                 href={item.href}
+                                icon={item.icon}
                                 label={item.label}
                                 active={active === item.id}
                             />

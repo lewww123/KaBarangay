@@ -92,6 +92,26 @@ class CertificateRequestController extends Controller
                         $certificateRequest->certificate,
                     );
 
+                $historyRows = \App\Models\CertificateRequestStatusHistory::query()
+                    ->with('actor:id,name')
+                    ->where('certificate_request_id', $certificateRequest->id)
+                    ->where('barangay_id', $certificateRequest->barangay_id)
+                    ->orderBy('changed_at')->orderBy('id')
+                    ->get();
+
+                if ($historyRows->isEmpty()) {
+                    $historyRows = collect([(object) [
+                        'previous_status' => null,
+                        'new_status' => $certificateRequest->status,
+                        'action' => 'created',
+                        'changed_at' => $certificateRequest->submitted_at ?? $certificateRequest->created_at ?? now(),
+                        'actor' => null,
+                        'actor_role' => null,
+                        'source' => 'system',
+                        'remarks' => null,
+                    ]]);
+                }
+
                 return [
                     'id' => $certificateRequest->id,
                     'reference' => $certificateRequest->reference,
@@ -113,9 +133,16 @@ class CertificateRequestController extends Controller
                             ? CertificateRequestDetails::fieldsForCertificate($certificateRequest->certificate)
                             : null,
                     ),
+                    'public_meta' => CertificateRequestDetails::publicMeta($certificateRequest->additional_details),
                     'status' => $certificateRequest->status,
-                    'admin_note' => $certificateRequest->admin_note,
                     'submitted_at' => $certificateRequest->submitted_at?->format('F j, Y') ?? '',
+                    'status_history' => $historyRows->map(fn ($h) => [
+                        'previous_status' => $h->previous_status,
+                        'new_status' => $h->new_status,
+                        'action' => $h->action,
+                        'changed_at' => $h->changed_at?->format('F j, Y g:i A'),
+                        'changed_at_iso' => $h->changed_at?->toIso8601String(),
+                    ])->values()->all(),
                 ];
             });
 

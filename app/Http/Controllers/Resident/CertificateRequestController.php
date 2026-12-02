@@ -4,13 +4,19 @@ namespace App\Http\Controllers\Resident;
 
 use App\Http\Controllers\Controller;
 use App\Models\Certificate;
+use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
+use App\Models\Collection as CollectionModel;
 use App\Models\Resident;
+use App\Observers\ResidentUpdateObserver;
 use App\Support\AuditLogger;
 use App\Support\CertificateRequestDetails;
+use App\Support\CertificateRequestWorkflow;
 use App\Support\CertificateTemplates;
 use App\Support\CertificateTenantAccess;
 use App\Support\DelayedPsaCertificate;
+use App\Support\FinancialDisclosureScope;
 use App\Support\ResidentContext;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -109,7 +115,7 @@ class CertificateRequestController extends Controller
                     ->latest('created_at')
                     ->paginate(10, ['*'], 'requests_page')
                     ->withQueryString()
-                    ->through(function (CertificateRequest $request) {
+                    ->through(function (CertificateRequest $request) use ($resident) {
                         $payload = CertificateRequestDetails::decode(
                             $request->additional_details,
                         );
@@ -126,6 +132,19 @@ class CertificateRequestController extends Controller
                             'purpose' => $request->purpose,
                             'fee' => (float) $request->fee,
                             'status' => $request->status,
+                            'feeAssessmentState' => CertificateRequestWorkflow::effectiveFeeAssessmentState($request),
+                            'feeAssessmentLabel' => match (CertificateRequestWorkflow::effectiveFeeAssessmentState($request)) {
+                                'paid' => 'Paid',
+                                'free' => 'Free',
+                                default => 'To be assessed',
+                            },
+                            'feeAssessedAt' => $request->fee_assessed_at?->toIso8601String(),
+                            'payment' => $this->paymentPayload($request, $resident->barangay_id),
+                            'canCancel' => $request->status === 'Pending'
+                                && $request->collection_id === null
+                                && $request->amount_paid === null
+                                && ! $this->hasActiveCollection($request)
+                                && ! $this->hasIssuance($request),
                             'date' => (
                                 $request->submitted_at
                                 ?? $request->created_at
@@ -137,7 +156,33 @@ class CertificateRequestController extends Controller
                                 $type,
                                 $payload['fields'],
                             ),
-                            'adminNote' => $request->admin_note,
+                            'statusHistory' => (function () use ($request, $resident) {
+                                $rows = CertificateRequestStatusHistory::query()
+                                    ->where('certificate_request_id', $request->id)
+                                    ->where('barangay_id', $resident->barangay_id)
+                                    ->orderBy('changed_at')->orderBy('id')
+                                    ->get();
+
+                                if ($rows->isEmpty()) {
+                                    return [[
+                                        'previous_status' => null,
+                                        'new_status' => $request->status,
+                                        'action' => 'created',
+                                        'changed_at' => ($request->submitted_at ?? $request->created_at)?->format('F j, Y g:i A'),
+                                        'changed_at_iso' => ($request->submitted_at ?? $request->created_at)?->toIso8601String(),
+                                        'resident_message' => CertificateRequestWorkflow::residentMessage($request->status, 'created'),
+                                    ]];
+                                }
+
+                                return $rows->map(fn ($h) => [
+                                    'previous_status' => $h->previous_status,
+                                    'new_status' => $h->new_status,
+                                    'action' => $h->action,
+                                    'changed_at' => $h->changed_at?->format('F j, Y g:i A'),
+                                    'changed_at_iso' => $h->changed_at?->toIso8601String(),
+                                    'resident_message' => $h->resident_message ?: CertificateRequestWorkflow::residentMessage($h->new_status, $h->action),
+                                ])->values()->all();
+                            })(),
                         ];
                     })),
             ]
@@ -152,6 +197,81 @@ class CertificateRequestController extends Controller
         $this->createValidatedRequest($request);
 
         return redirect()->route('resident.certificates')->with('success', 'Certificate request submitted successfully.');
+    }
+
+    public function cancel(Request $request, CertificateRequest $certificateRequest): RedirectResponse
+    {
+        $resident = ResidentContext::get();
+        $lockedRequest = null;
+        $changed = false;
+
+        DB::transaction(function () use (
+            $certificateRequest,
+            $resident,
+            &$lockedRequest,
+            &$changed,
+        ) {
+            $locked = CertificateRequest::query()
+                ->whereKey($certificateRequest->id)
+                ->where('barangay_id', $resident->barangay_id)
+                ->where('resident_id', $resident->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($locked->status === 'Cancelled') {
+                $lockedRequest = $locked;
+
+                return;
+            }
+
+            if ($locked->status !== 'Pending'
+                || $locked->collection_id !== null
+                || $locked->amount_paid !== null
+                || $this->hasActiveCollection($locked)
+                || $this->hasIssuance($locked)) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'This certificate request can no longer be cancelled.',
+                ]);
+            }
+
+            $locked->update(['cancelled_by_resident_id' => $resident->id]);
+
+            CertificateRequestWorkflow::apply(
+                $locked,
+                'Cancelled',
+                $locked->admin_note,
+                [
+                    'actor_id' => null,
+                    'actor_role' => 'resident',
+                    'action' => 'resident_cancelled',
+                    'source' => 'resident',
+                    'resident_message' => CertificateRequestWorkflow::residentMessage('Cancelled', 'resident_cancelled'),
+                    'idempotency_key' => 'resident_cancel:'.$locked->id,
+                ],
+            );
+
+            $changed = true;
+            $lockedRequest = $locked->fresh();
+        });
+
+        if ($changed) {
+            AuditLogger::record(
+                'certificate_request.cancelled_by_resident',
+                $resident->barangay_id,
+                null,
+                'certificate_request',
+                $lockedRequest->id,
+                [
+                    'action' => 'resident_cancelled',
+                    'new_status' => 'Cancelled',
+                ],
+                $request->ip(),
+            );
+
+            ResidentUpdateObserver::notifyCertificateRequest($lockedRequest, 'resident_cancelled');
+        }
+
+        return redirect()->route('resident.certificates')->with('success', 'Certificate request cancelled.');
     }
 
     public function createValidatedRequest(Request $request, array $submissionIdentity = []): CertificateRequest
@@ -255,7 +375,7 @@ class CertificateRequestController extends Controller
             $reference,
             $submissionIdentity
         ) {
-            return CertificateRequest::create([
+            $created = CertificateRequest::create([
                 'barangay_id' => $resident->barangay_id,
                 'resident_id' => $resident->id,
                 'certificate_id' => $certificate->id,
@@ -272,6 +392,15 @@ class CertificateRequestController extends Controller
                 'submitted_at' => now(),
                 ...$submissionIdentity,
             ]);
+
+            CertificateRequestWorkflow::recordInitial($created, [
+                'actor_id' => null,
+                'actor_role' => 'resident',
+                'action' => 'created',
+                'source' => 'resident',
+            ]);
+
+            return $created;
         });
 
         /*
@@ -301,5 +430,51 @@ class CertificateRequestController extends Controller
         );
 
         return $certificateRequest;
+    }
+
+    private function hasIssuance(CertificateRequest $certificateRequest): bool
+    {
+        return CertificateIssuance::query()
+            ->where('barangay_id', $certificateRequest->barangay_id)
+            ->where('certificate_request_id', $certificateRequest->id)
+            ->exists();
+    }
+
+    private function hasActiveCollection(CertificateRequest $certificateRequest): bool
+    {
+        return CollectionModel::query()
+            ->where(function ($collections) use ($certificateRequest) {
+                $collections->where('certificate_request_id', $certificateRequest->id);
+
+                if ($certificateRequest->collection_id !== null) {
+                    $collections->orWhere('id', $certificateRequest->collection_id);
+                }
+            })
+            ->where('status', '!=', 'Voided')
+            ->exists();
+    }
+
+    private function paymentPayload(CertificateRequest $certificateRequest, int $barangayId): array
+    {
+        $collection = FinancialDisclosureScope::collections($barangayId)
+            ->with('verifiedBy:id,name')
+            ->where('collections.status', 'Verified')
+            ->whereNull('collections.void_reason')
+            ->where(function ($collections) use ($certificateRequest) {
+                $collections->where('collections.certificate_request_id', $certificateRequest->id);
+
+                if ($certificateRequest->collection_id !== null) {
+                    $collections->orWhere('collections.id', $certificateRequest->collection_id);
+                }
+            })
+            ->first();
+
+        return [
+            'orNumber' => $collection?->or_number,
+            'amount' => $collection !== null ? (string) $collection->amount : null,
+            'date' => $collection?->collection_date?->format('Y-m-d'),
+            'verifiedBy' => $collection?->verifiedBy?->name,
+            'waived' => (bool) $collection?->is_waived,
+        ];
     }
 }

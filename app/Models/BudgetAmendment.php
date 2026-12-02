@@ -30,9 +30,14 @@ class BudgetAmendment extends Model
 
     protected $fillable = [
         'allocation_id',
+        'fund_source_id',
         'amount',
         'reference_no',
         'reason',
+        'status',
+        'effective_date',
+        'approved_by',
+        'requires_reconciliation',
         'created_by',
         'created_at',
     ];
@@ -41,6 +46,8 @@ class BudgetAmendment extends Model
     {
         return [
             'amount' => 'decimal:2',
+            'effective_date' => 'date',
+            'requires_reconciliation' => 'boolean',
             'created_at' => 'datetime',
         ];
     }
@@ -51,6 +58,16 @@ class BudgetAmendment extends Model
     public function allocation(): BelongsTo
     {
         return $this->belongsTo(Allocation::class);
+    }
+
+    public function fundSource(): BelongsTo
+    {
+        return $this->belongsTo(FinancialFundSource::class, 'fund_source_id');
+    }
+
+    public function approvedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'approved_by');
     }
 
     /**

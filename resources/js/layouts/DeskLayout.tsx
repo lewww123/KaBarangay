@@ -262,7 +262,7 @@ export function DeskNavLink({
     return (
         <Link
             prefetch="hover"
-            cacheFor="10s"
+            cacheFor="30s"
             href={href}
             title={collapsed ? label : undefined}
             aria-current={active ? 'page' : undefined}
@@ -293,7 +293,7 @@ export function DeskSubNavLink({
     return (
         <Link
             prefetch="hover"
-            cacheFor="10s"
+            cacheFor="30s"
             href={href}
             aria-current={active ? 'page' : undefined}
             className={cn(

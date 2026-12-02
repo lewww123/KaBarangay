@@ -66,6 +66,7 @@ export default function ClerkLayout({
                             label="Certificates"
                             active={active === 'certificates'}
                         />
+
                     </DeskNavGroup>
 
                     <DeskNavGroup label="Community">

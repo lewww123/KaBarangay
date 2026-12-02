@@ -20,7 +20,10 @@ export default function NotificationBell() {
     const [busy, setBusy] = useState(false);
     const root = useRef<HTMLDivElement>(null);
     const button = useRef<HTMLButtonElement>(null);
+    const inFlight = useRef(false);
     const load = useCallback(async () => {
+        if (inFlight.current) return;
+        inFlight.current = true;
         try {
             const { data } = await axios.get('/resident/notifications');
             if (
@@ -35,6 +38,8 @@ export default function NotificationBell() {
             setError('');
         } catch {
             setError('Could not refresh notifications. Please try again.');
+        } finally {
+            inFlight.current = false;
         }
     }, []);
 
@@ -45,9 +50,11 @@ export default function NotificationBell() {
         };
         const timer = window.setInterval(refresh, 30000);
         window.addEventListener('focus', refresh);
+        document.addEventListener('visibilitychange', refresh);
         return () => {
             window.clearInterval(timer);
             window.removeEventListener('focus', refresh);
+            document.removeEventListener('visibilitychange', refresh);
         };
     }, [load]);
 

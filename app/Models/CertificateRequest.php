@@ -20,6 +20,14 @@ class CertificateRequest extends Model
         'amount_paid',
         'is_waived',
         'collection_id',
+        'fee_assessment_state',
+        'fee_assessed_at',
+        'fee_assessed_by',
+        'fee_exemption_basis',
+        'cancelled_at',
+        'cancelled_by_resident_id',
+        'payment_confirmed_at',
+        'payment_confirmed_by',
         'status',
         'business_name',
         'business_address',
@@ -39,6 +47,9 @@ class CertificateRequest extends Model
             'fee' => 'decimal:2',
             'amount_paid' => 'decimal:2',
             'is_waived' => 'boolean',
+            'fee_assessed_at' => 'datetime',
+            'cancelled_at' => 'datetime',
+            'payment_confirmed_at' => 'datetime',
             'submitted_at' => 'datetime',
             'reviewed_at' => 'datetime',
             'processing_at' => 'datetime',
@@ -69,5 +80,25 @@ class CertificateRequest extends Model
     public function collection(): BelongsTo
     {
         return $this->belongsTo(Collection::class);
+    }
+
+    public function feeAssessedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'fee_assessed_by');
+    }
+
+    public function paymentConfirmedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'payment_confirmed_by');
+    }
+
+    public function cancelledByResident(): BelongsTo
+    {
+        return $this->belongsTo(Resident::class, 'cancelled_by_resident_id');
+    }
+
+    public function statusHistories()
+    {
+        return $this->hasMany(CertificateRequestStatusHistory::class)->orderBy('changed_at')->orderBy('id');
     }
 }

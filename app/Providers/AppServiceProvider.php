@@ -9,8 +9,14 @@ use App\Models\Certificate;
 use App\Models\CertificateRequest;
 use App\Models\CitizenCharterService;
 use App\Models\CitizenCharterVersion;
+use App\Models\LuponCase;
+use App\Models\LuponCaseParty;
+use App\Models\LuponComplaint;
+use App\Models\LuponHearing;
+use App\Models\LuponSettlement;
 use App\Models\OrgChartPosition;
 use App\Models\User;
+use App\Observers\RecordVerificationLuponObserver;
 use App\Observers\ReferenceDataObserver;
 use App\Observers\ResidentUpdateObserver;
 use App\Observers\UserAuthCacheObserver;
@@ -68,6 +74,9 @@ class AppServiceProvider extends ServiceProvider
         AnnouncementAttendance::observe(ResidentUpdateObserver::class);
         foreach ([Certificate::class, OrgChartPosition::class, CitizenCharterService::class, CitizenCharterVersion::class] as $referenceModel) {
             $referenceModel::observe(ReferenceDataObserver::class);
+        }
+        foreach ([LuponCase::class, LuponComplaint::class, LuponCaseParty::class, LuponHearing::class, LuponSettlement::class] as $recordVerificationModel) {
+            $recordVerificationModel::observe(RecordVerificationLuponObserver::class);
         }
 
     }

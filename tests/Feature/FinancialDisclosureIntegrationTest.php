@@ -10,12 +10,15 @@ use App\Models\Collection;
 use App\Models\Disbursement;
 use App\Models\DisclosurePeriod;
 use App\Models\FinancialAttachment;
+use App\Models\FinancialFundSource;
 use App\Models\StaffAssignment;
 use App\Models\User;
 use App\Support\AllocationBalance;
+use App\Support\FinancialBudgetService;
 use App\Support\FinancialDisclosureStatus;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
@@ -134,6 +137,47 @@ class FinancialDisclosureIntegrationTest extends TestCase
                 ->where('allocations.next_page_url', fn ($url) => str_contains((string) $url, 'category=MOOE'))
                 ->where('filters.category', 'MOOE')
                 ->where('filters.sort', 'amount_desc'));
+    }
+
+    public function test_allocation_funding_source_filter_and_amendment_total_are_provided(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $this->get('/admin/financial-disclosure/allocations')->assertOk();
+
+        $sourceIds = FinancialFundSource::query()
+            ->where('barangay_id', $context['barangay']->id)
+            ->orderBy('code')
+            ->limit(2)
+            ->pluck('id')
+            ->all();
+
+        $matchingAllocation = $this->createAllocation([
+            'name' => 'Funded PPA',
+            'reference_no' => 'ALLOC-FUND-SOURCE',
+            'fund_source_id' => $sourceIds[0],
+        ]);
+        $this->createAllocation([
+            'name' => 'Other Source PPA',
+            'reference_no' => 'ALLOC-OTHER-SOURCE',
+            'fund_source_id' => $sourceIds[1],
+        ]);
+
+        $this->post("/admin/financial-disclosure/allocations/{$matchingAllocation->id}/amendments", [
+            'amount' => '50.00',
+            'reason' => 'Approved increase',
+            'effective_date' => '2026-11-30',
+        ])->assertRedirect();
+
+        $this->get('/admin/financial-disclosure/allocations?fund_source_id='.$sourceIds[0])
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Allocation')
+                ->where('allocations.total', 1)
+                ->where('allocations.data.0.id', $matchingAllocation->id)
+                ->where('allocations.data.0.amendments_total', 50)
+                ->where('filters.fund_source_id', $sourceIds[0]));
     }
 
     public function test_collection_crud_duplicate_or_waiver_verification_and_void_workflow(): void
@@ -258,8 +302,6 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'FD-REQ-PAYABLE-'.Str::upper(Str::random(6)),
             50,
         );
-        $this->createIssuanceFor($context, $certificate, $request, $clerk);
-
         $this->actingAs($context['admin'])
             ->post('/admin/financial-disclosure/collections', [
                 'collection_date' => '2026-11-10',
@@ -287,7 +329,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
                 'is_waived' => false,
             ])
             ->assertOk()
-            ->assertJsonPath('status', 'Ready for Claim');
+            ->assertJsonPath('status', 'Processing');
 
         $collection = Collection::query()->where('or_number', $orNumber)->firstOrFail();
 
@@ -302,7 +344,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
         $this->assertDatabaseHas('certificate_requests', [
             'id' => $request->id,
             'collection_id' => $collection->id,
-            'status' => 'Ready for Claim',
+            'status' => 'Processing',
             'or_number' => $orNumber,
             'amount_paid' => 50,
         ]);
@@ -324,8 +366,6 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'FD-REQ-DUP-'.Str::upper(Str::random(6)),
             50,
         );
-        $this->createIssuanceFor($context, $certificate, $secondRequest, $clerk);
-
         $this->actingAs($clerk)
             ->postJson("/clerk/certificates/requests/{$secondRequest->id}/confirm-payment", [
                 'confirm_payment' => true,
@@ -339,6 +379,12 @@ class FinancialDisclosureIntegrationTest extends TestCase
         $this->assertDatabaseMissing('collections', [
             'certificate_request_id' => $secondRequest->id,
         ]);
+
+        $this->createIssuanceFor($context, $certificate, $request, $clerk);
+        $request->forceFill([
+            'status' => 'Ready for Claim',
+            'ready_for_claim_at' => now(),
+        ])->save();
 
         $this->actingAs($context['admin'])
             ->post("/admin/financial-disclosure/collections/{$collection->id}/void", [
@@ -373,8 +419,6 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'FD-REQ-UPDATE-'.Str::upper(Str::random(6)),
             50,
         );
-        $this->createIssuanceFor($context, $certificate, $request, $clerk);
-
         $orNumber = 'OR-LINKED-UPDATE-'.Str::upper(Str::random(6));
 
         $this->actingAs($clerk)
@@ -499,7 +543,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'verified_at' => now(),
         ]);
         $certificateRequest->update([
-            'status' => 'Needs Action',
+            'status' => 'Processing',
             'ready_for_claim_at' => now(),
             'collection_id' => $collection->id,
             'or_number' => $collection->or_number,
@@ -518,7 +562,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
         ]);
         $this->assertDatabaseHas('certificate_requests', [
             'id' => $certificateRequest->id,
-            'status' => 'Needs Action',
+            'status' => 'Processing',
             'collection_id' => $collection->id,
             'or_number' => $collection->or_number,
             'amount_paid' => 50,
@@ -602,7 +646,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'verified_at' => now(),
         ]);
         $certificateRequest->update([
-            'status' => 'Needs Action',
+            'status' => 'Processing',
             'collection_id' => $collection->id,
             'or_number' => $collection->or_number,
             'amount_paid' => $collection->amount,
@@ -651,7 +695,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
         ]);
 
         $this->actingAs($context['admin'])
-            ->get('/admin/financial-disclosure/collections')
+            ->get('/admin/financial-disclosure/collections?fiscal_year=2026')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('collections.data.0.id', $collection->id)
@@ -752,6 +796,16 @@ class FinancialDisclosureIntegrationTest extends TestCase
             ->assertInertia(fn ($page) => $page
                 ->component('Admin/FinancialDisclosure/Collection')
                 ->where('collections.total', 6)
+                ->where('analytics', null)
+                ->where('summary.total_collections', 250)
+                ->where('summary.certificate_revenue', 250)
+                ->where('summary.pending_verification', 1)
+                ->where('filterOptions.certificates', fn ($certificates) => collect($certificates)->contains(fn ($certificate) => $certificate['label'] === 'Barangay Clearance')));
+
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('collections', null)
                 ->where('analytics.period', 'monthly')
                 ->where('analytics.date_from', '2026-11-01')
                 ->where('analytics.date_to', '2026-11-30')
@@ -764,24 +818,22 @@ class FinancialDisclosureIntegrationTest extends TestCase
                 ->where('analytics.by_certificate_type', fn ($entries) => collect($entries)->contains(fn ($entry) => $entry['label'] === 'Barangay Clearance' && (float) $entry['amount'] === 200.0 && $entry['count'] === 2))
                 ->where('analytics.by_certificate_type', fn ($entries) => collect($entries)->contains(fn ($entry) => $entry['label'] === 'Certificate of Indigency' && (float) $entry['amount'] === 50.0 && $entry['count'] === 1))
                 ->where('analytics.trend', fn ($trend) => (float) collect($trend)->firstWhere('key', '2026-11-09')['amount'] === 100.0)
-                ->where('analytics.trend', fn ($trend) => (float) collect($trend)->firstWhere('key', '2026-11-10')['amount'] === 150.0)
-                ->where('filterOptions.certificates', fn ($certificates) => collect($certificates)->contains(fn ($certificate) => $certificate['label'] === 'Barangay Clearance')));
+                ->where('analytics.trend', fn ($trend) => (float) collect($trend)->firstWhere('key', '2026-11-10')['amount'] === 150.0));
 
-        $this->get('/admin/financial-disclosure/collections?period=daily&date=2026-11-10')
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=daily&date=2026-11-10')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
-                ->where('collections.total', 4)
                 ->where('analytics.totals.amount', 150)
                 ->where('analytics.trend', fn ($trend) => count($trend) === 1));
 
-        $this->get('/admin/financial-disclosure/collections?period=weekly&date=2026-11-10')
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=weekly&date=2026-11-10')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('analytics.date_from', '2026-11-09')
                 ->where('analytics.date_to', '2026-11-15')
                 ->where('analytics.totals.amount', 250));
 
-        $this->get('/admin/financial-disclosure/collections?period=yearly&date=2026-12-15')
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=yearly&date=2026-12-15')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('analytics.date_from', '2026-01-01')
@@ -789,7 +841,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
                 ->where('analytics.totals.amount', 300)
                 ->where('analytics.trend', fn ($trend) => (float) collect($trend)->firstWhere('key', '2026-12')['amount'] === 50.0));
 
-        $this->get('/admin/financial-disclosure/collections?period=range&date_from=2026-11-10&date_to=2026-11-30')
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=range&date_from=2026-11-10&date_to=2026-11-30')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('analytics.period', 'range')
@@ -802,46 +854,298 @@ class FinancialDisclosureIntegrationTest extends TestCase
             ->assertInertia(fn ($page) => $page
                 ->where('filters.certificate_id', $clearance->id)
                 ->where('collections.total', 4)
-                ->where('analytics.totals.amount', 250)
-                ->where('analytics.totals.paid_count', 3));
+                ->where('summary.total_collections', 200)
+                ->where('summary.certificate_revenue', 200));
 
         $this->get('/admin/financial-disclosure/collections?period=daily&date=2026-11-10&certificate_id='.$clearance->id)
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('collections.total', 2)
-                ->where('analytics.totals.amount', 150)
-                ->where('analytics.totals.paid_count', 2)
-                ->where('analytics.totals.waived_count', 1));
+                ->where('summary.total_collections', 100)
+                ->where('summary.certificate_revenue', 100));
 
-        $this->get('/admin/financial-disclosure/collections?period=weekly&date=2026-11-10&certificate_id='.$clearance->id)
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=weekly&date=2026-11-10&certificate_id='.$clearance->id)
             ->assertOk()
             ->assertInertia(fn ($page) => $page
-                ->where('analytics.totals.amount', 250)
-                ->where('analytics.totals.paid_count', 3));
+                ->where('analytics.totals.amount', 200)
+                ->where('analytics.totals.paid_count', 2));
 
-        $this->get('/admin/financial-disclosure/collections?period=yearly&date=2026-12-15&certificate_id='.$clearance->id)
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=yearly&date=2026-12-15&certificate_id='.$clearance->id)
             ->assertOk()
             ->assertInertia(fn ($page) => $page
-                ->where('analytics.totals.amount', 300)
-                ->where('analytics.totals.paid_count', 4));
+                ->where('analytics.totals.amount', 200)
+                ->where('analytics.totals.paid_count', 2));
 
         $this->get('/admin/financial-disclosure/collections?period=range&date_from=2026-11-10&date_to=2026-11-30&certificate_id='.$indigency->id)
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('collections.total', 2)
-                ->where('analytics.totals.amount', 150)
-                ->where('analytics.totals.paid_count', 2));
+                ->where('summary.total_collections', 50));
 
         $this->get('/admin/financial-disclosure/collections?period=monthly&date=2026-11-15&status=Pending')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('collections.total', 1)
-                ->where('analytics.totals.amount', 250)
-                ->where('analytics.totals.paid_count', 3));
+                ->where('summary.total_collections', 0));
 
         $this->get('/admin/financial-disclosure/collections?period=range&date_from=2026-11-30&date_to=2026-11-10')
             ->assertRedirect()
             ->assertSessionHasErrors('date_to');
+    }
+
+    public function test_collection_tabs_lazy_load_only_selected_tab_data(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $certificate = Certificate::create([
+            'barangay_id' => $context['barangay']->id,
+            'code' => 'FD-TAB-CLEARANCE',
+            'name' => 'Barangay Clearance',
+            'fee' => 100,
+            'is_active' => true,
+        ]);
+        $certificateRequest = $this->createCollectionCertificateRequest($context, $certificate, 'FD-TAB-REQ-001', 100);
+        $verified = [
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ];
+
+        $certificateCollection = $this->createCollection(array_merge($verified, [
+            'collection_date' => '2026-11-10',
+            'collection_type' => $certificate->name,
+            'amount' => '100.00',
+            'or_number' => 'OR-TAB-001',
+            'certificate_request_id' => $certificateRequest->id,
+        ]));
+        $certificateRequest->update([
+            'collection_id' => $certificateCollection->id,
+            'amount_paid' => $certificateCollection->amount,
+        ]);
+
+        $this->createCollection(array_merge($verified, [
+            'collection_date' => '2026-11-11',
+            'collection_type' => 'Market Stall Rent',
+            'amount' => '50.00',
+            'or_number' => 'OR-TAB-002',
+        ]));
+
+        $this->get('/admin/financial-disclosure/collections?period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('tab', 'all')
+                ->where('collections.total', 2)
+                ->where('certificateData', null)
+                ->where('incomeSourceData', null)
+                ->where('analytics', null)
+                ->where('summary.total_collections', 150)
+                ->where('summary.certificate_revenue', 100)
+                ->where('summary.other_collections', 50)
+                ->where('collections.data.0.source_module', fn ($source) => in_array($source, ['certificate', 'manual'], true)));
+
+        $this->get('/admin/financial-disclosure/collections?tab=certificates&period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('tab', 'certificates')
+                ->where('collections', null)
+                ->where('analytics', null)
+                ->where('certificateData.revenue', 100)
+                ->where('certificateData.paid_count', 1)
+                ->where('certificateData.types', fn ($types) => collect($types)->contains(fn ($type) => $type['key'] === 'certificate:'.$certificate->id && (float) $type['paid_amount'] === 100.0)));
+
+        $this->get('/admin/financial-disclosure/collections?tab=income_sources&period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('tab', 'income_sources')
+                ->where('collections', null)
+                ->where('analytics', null)
+                ->where('certificateData', null)
+                ->where('incomeSourceData.total_amount', 150)
+                ->where('incomeSourceData.sources', fn ($sources) => collect($sources)->contains(fn ($source) => $source['key'] === 'certificate_fees' && (float) $source['amount'] === 100.0))
+                ->where('incomeSourceData.sources', fn ($sources) => collect($sources)->contains(fn ($source) => $source['key'] === 'local_revenue' && (float) $source['amount'] === 50.0)));
+
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('tab', 'analytics')
+                ->where('collections', null)
+                ->where('analytics.totals.amount', 150)
+                ->where('analytics.collection_mode.manual.amount', 50)
+                ->where('analytics.collection_mode.automatic.amount', 100)
+                ->where('analytics.comparison.date_from', '2026-10-01'));
+    }
+
+    public function test_certificate_type_and_income_source_drilldowns_are_barangay_isolated(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $certificate = Certificate::create([
+            'barangay_id' => $context['barangay']->id,
+            'code' => 'FD-DRILL-CLEARANCE',
+            'name' => 'Barangay Clearance',
+            'fee' => 100,
+            'is_active' => true,
+        ]);
+        $certificateRequest = $this->createCollectionCertificateRequest($context, $certificate, 'FD-DRILL-REQ-001', 100);
+        $collection = $this->createCollection([
+            'collection_date' => '2026-11-10',
+            'collection_type' => $certificate->name,
+            'amount' => '100.00',
+            'or_number' => 'OR-DRILL-001',
+            'certificate_request_id' => $certificateRequest->id,
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ]);
+        $certificateRequest->update([
+            'collection_id' => $collection->id,
+            'amount_paid' => $collection->amount,
+        ]);
+
+        $this->createCollection([
+            'collection_date' => '2026-11-12',
+            'collection_type' => 'Market Stall Rent',
+            'amount' => '75.00',
+            'or_number' => 'OR-DRILL-002',
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ]);
+
+        $this->getJson('/admin/financial-disclosure/collections/certificate-types/certificate:'.$certificate->id.'?period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertJsonPath('type.key', 'certificate:'.$certificate->id)
+            ->assertJsonPath('transactions.total', 1)
+            ->assertJsonPath('transactions.data.0.id', $collection->id);
+
+        $this->getJson('/admin/financial-disclosure/collections/income-sources/local_revenue?period=monthly&date=2026-11-15')
+            ->assertOk()
+            ->assertJsonPath('source.key', 'local_revenue')
+            ->assertJsonPath('source.amount', 75)
+            ->assertJsonPath('transactions.total', 1);
+
+        $foreignBarangay = $this->createBarangay('Drilldown Foreign', 'FD-DRILL-FOREIGN');
+        $foreignPurok = $this->createPurok($foreignBarangay);
+        $foreignAdmin = $this->createAssignedStaff([
+            'barangay' => $foreignBarangay,
+            'purok' => $foreignPurok,
+        ], 'admin', 'Foreign Admin');
+
+        $this->actingAs($foreignAdmin)
+            ->getJson('/admin/financial-disclosure/collections/certificate-types/certificate:'.$certificate->id.'?period=monthly&date=2026-11-15')
+            ->assertNotFound();
+    }
+
+    public function test_collection_details_expose_certificate_payment_snapshot_and_history(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $certificate = Certificate::create([
+            'barangay_id' => $context['barangay']->id,
+            'code' => 'FD-DETAIL-CLEARANCE',
+            'name' => 'Barangay Clearance',
+            'fee' => 80,
+            'is_active' => true,
+        ]);
+        $certificateRequest = $this->createCollectionCertificateRequest($context, $certificate, 'FD-DETAIL-REQ-001', 80);
+        $collection = $this->createCollection([
+            'collection_date' => '2026-11-10',
+            'collection_type' => $certificate->name,
+            'amount' => '80.00',
+            'or_number' => 'OR-DETAIL-001',
+            'certificate_request_id' => $certificateRequest->id,
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ]);
+        $certificateRequest->update([
+            'collection_id' => $collection->id,
+            'or_number' => $collection->or_number,
+            'amount_paid' => $collection->amount,
+            'payment_confirmed_at' => now(),
+            'payment_confirmed_by' => $context['verifier']->id,
+        ]);
+        DB::table('certificate_request_status_histories')->insert([
+            'certificate_request_id' => $certificateRequest->id,
+            'barangay_id' => $context['barangay']->id,
+            'actor_id' => $context['verifier']->id,
+            'previous_status' => 'For Payment',
+            'new_status' => 'Processing',
+            'action' => 'payment_confirmed',
+            'source' => 'clerk',
+            'changed_at' => now(),
+        ]);
+
+        $this->getJson('/admin/financial-disclosure/collections/'.$collection->id)
+            ->assertOk()
+            ->assertJsonPath('collection.source_module', 'certificate')
+            ->assertJsonPath('certificate.reference', $certificateRequest->reference)
+            ->assertJsonPath('certificate.assessed_fee', 80)
+            ->assertJsonPath('certificate.amount_paid', 80)
+            ->assertJsonPath('certificate.status_history.0.new_status', 'Processing');
+    }
+
+    public function test_fiscal_year_and_quarterly_collection_periods_are_database_driven(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $verified = [
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ];
+
+        $this->createCollection(array_merge($verified, [
+            'collection_date' => '2025-08-10',
+            'collection_type' => 'Market Stall Rent',
+            'amount' => '25.00',
+            'or_number' => 'OR-FY-2025',
+        ]));
+        $this->createCollection(array_merge($verified, [
+            'collection_date' => '2026-02-10',
+            'collection_type' => 'Market Stall Rent',
+            'amount' => '40.00',
+            'or_number' => 'OR-Q1-2026',
+        ]));
+        $this->createCollection(array_merge($verified, [
+            'collection_date' => '2026-05-10',
+            'collection_type' => 'Market Stall Rent',
+            'amount' => '60.00',
+            'or_number' => 'OR-Q2-2026',
+        ]));
+
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&fiscal_year=2025')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('analytics.date_from', '2025-01-01')
+                ->where('analytics.date_to', '2025-12-31')
+                ->where('analytics.totals.amount', 25)
+                ->where('filters.fiscal_year', 2025));
+
+        $this->get('/admin/financial-disclosure/collections?tab=analytics&fiscal_year=2026&period=quarterly&date=2026-05-15')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('analytics.period', 'quarterly')
+                ->where('analytics.date_from', '2026-04-01')
+                ->where('analytics.date_to', '2026-06-30')
+                ->where('analytics.totals.amount', 60));
+
+        $this->get('/admin/financial-disclosure/collections?fiscal_year=not-a-year')
+            ->assertRedirect()
+            ->assertSessionHasErrors('fiscal_year');
+    }
+
+    public function test_collection_fiscal_year_options_use_driver_compatible_expressions(): void
+    {
+        $source = (string) file_get_contents(app_path('Http/Controllers/Admin/FinancialDisclosure/CollectionController.php'));
+
+        $this->assertStringNotContainsString('SUBSTR(collections.collection_date', $source);
+        $this->assertStringContainsString('EXTRACT(YEAR FROM collections.collection_date)', $source);
+        $this->assertStringContainsString("strftime('%Y', collections.collection_date)", $source);
     }
 
     public function test_collection_pagination_preserves_reporting_filters(): void
@@ -1030,8 +1334,384 @@ class FinancialDisclosureIntegrationTest extends TestCase
                 ->where('filters.status', 'Draft'));
     }
 
+    public function test_disbursement_summary_reconciles_authoritative_balances_and_reports(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $allocation = $this->createAllocation([
+            'fiscal_year' => 2026,
+            'category' => 'MOOE',
+            'amount_approved' => '1000.00',
+        ]);
+
+        DB::table('budget_amendments')->insert([
+            'id' => (string) Str::uuid(),
+            'allocation_id' => $allocation->id,
+            'amount' => '200.00',
+            'reference_no' => 'AMD-DISB-EFFECTIVE',
+            'reason' => 'Approved augmentation',
+            'created_by' => $context['admin']->id,
+            'status' => 'Approved',
+            'effective_date' => '2026-11-01',
+            'created_at' => now(),
+        ]);
+
+        DB::table('budget_amendments')->insert([
+            'id' => (string) Str::uuid(),
+            'allocation_id' => $allocation->id,
+            'amount' => '999.00',
+            'reference_no' => 'AMD-DISB-PENDING',
+            'reason' => 'Not effective',
+            'created_by' => $context['admin']->id,
+            'status' => 'Pending',
+            'effective_date' => null,
+            'created_at' => now(),
+        ]);
+
+        $this->createDisbursement($allocation, [
+            'disbursement_date' => '2026-11-10',
+            'amount' => '300.00',
+            'status' => 'Released',
+            'dv_number' => 'DV-SUM-RELEASED',
+        ]);
+        $this->createDisbursement($allocation, [
+            'disbursement_date' => '2026-11-10',
+            'amount' => '150.00',
+            'status' => 'Approved',
+            'dv_number' => 'DV-SUM-APPROVED',
+        ]);
+        $this->createDisbursement($allocation, [
+            'disbursement_date' => '2026-11-10',
+            'amount' => '50.00',
+            'status' => 'Draft',
+            'dv_number' => 'DV-SUM-DRAFT',
+        ]);
+        $reversed = $this->createDisbursement($allocation, [
+            'disbursement_date' => '2026-11-10',
+            'amount' => '100.00',
+            'status' => 'Voided',
+            'dv_number' => 'DV-SUM-REVERSED',
+            'void_reason' => 'Returned funds',
+            'reversed_at' => now(),
+            'reversed_by' => $context['admin']->id,
+            'reversal_reason' => 'Returned funds',
+        ]);
+
+        DB::table('disbursement_reversals')->insert([
+            'id' => (string) Str::uuid(),
+            'disbursement_id' => $reversed->id,
+            'previous_status' => 'Released',
+            'reversal_reason' => 'Returned funds',
+            'reversed_by' => $context['admin']->id,
+            'reversed_at' => now(),
+        ]);
+
+        $this->get('/admin/financial-disclosure/disbursements')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Disbursement')
+                ->where('summary.total_allocated', 1200)
+                ->where('summary.total_disbursed', 300)
+                ->where('summary.committed_funds', 150)
+                ->where('summary.remaining_balance', 900)
+                ->where('summary.available_balance', 750)
+                ->where('summary.draft_count', 1)
+                ->where('summary.approved_count', 1)
+                ->where('summary.released_count', 1)
+                ->where('summary.voided_count', 1));
+
+        $this->get('/admin/financial-disclosure/status-reports?year=2026&month=11')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('summary.total_disbursements', 300)
+                ->where('summary.available_balance', 900)
+                ->where('summary.available_for_disbursement', 750));
+    }
+
+    public function test_disbursement_project_tab_loads_only_project_data_and_drilldown(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $small = $this->createAllocation([
+            'name' => 'Small Project',
+            'fiscal_year' => 2026,
+            'category' => 'MOOE',
+            'amount_approved' => '1000.00',
+        ]);
+        $large = $this->createAllocation([
+            'name' => 'Large Project',
+            'fiscal_year' => 2026,
+            'category' => 'PS',
+            'amount_approved' => '500.00',
+        ]);
+
+        $this->createDisbursement($small, ['amount' => '100.00', 'status' => 'Released', 'dv_number' => 'DV-PROJECT-S']);
+        $this->createDisbursement($large, ['amount' => '500.00', 'status' => 'Released', 'dv_number' => 'DV-PROJECT-L']);
+
+        $this->get('/admin/financial-disclosure/disbursements?tab=by_project&sort=amount_desc')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Disbursement')
+                ->where('disbursements', null)
+                ->where('history', null)
+                ->where('analytics', null)
+                ->where('projects.total', 2)
+                ->where('projects.data.0.name', 'Large Project')
+                ->where('projects.data.0.total_allocated', 500)
+                ->where('projects.data.0.disbursed_amount', 500)
+                ->where('projects.data.1.name', 'Small Project'));
+
+        $this->getJson("/admin/financial-disclosure/disbursements/projects/{$large->id}")
+            ->assertOk()
+            ->assertJsonPath('project.name', 'Large Project')
+            ->assertJsonPath('balance.effective_allocation', 500)
+            ->assertJsonPath('balance.actual_disbursed', 500)
+            ->assertJsonPath('balance.available_balance', 0)
+            ->assertJsonPath('transactions.total', 1)
+            ->assertJsonPath('transactions.data.0.dv_number', 'DV-PROJECT-L');
+    }
+
+    public function test_disbursement_history_tab_and_record_details_are_audit_backed(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $allocation = $this->createAllocation(['amount_approved' => '1000.00']);
+
+        $this->post('/admin/financial-disclosure/disbursements', [
+            'disbursement_date' => '2026-11-10',
+            'allocation_id' => $allocation->id,
+            'payee' => 'History Supplier',
+            'purpose' => 'Office supplies',
+            'amount' => '100.00',
+            'dv_number' => 'DV-HISTORY',
+        ])->assertRedirect();
+
+        $disbursement = Disbursement::query()->where('dv_number', 'DV-HISTORY')->firstOrFail();
+
+        $this->post("/admin/financial-disclosure/disbursements/{$disbursement->id}/approve")->assertRedirect();
+        $this->post("/admin/financial-disclosure/disbursements/{$disbursement->id}/release")->assertRedirect();
+        $this->post("/admin/financial-disclosure/disbursements/{$disbursement->id}/void", [
+            'void_reason' => 'Duplicate DV',
+        ])->assertRedirect();
+
+        $this->get('/admin/financial-disclosure/disbursements?tab=history')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Disbursement')
+                ->where('disbursements', null)
+                ->where('projects', null)
+                ->where('analytics', null)
+                ->where('history.total', 4)
+                ->where('history.data.0.entity_reference', 'DV-HISTORY'));
+
+        $this->get('/admin/financial-disclosure/disbursements?tab=history&status=Voided')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('history.total', 1)
+                ->where('history.data.0.event', FinancialDisclosureStatus::PUBLIC_EVENT_PREFIX.'disbursement_voided'));
+
+        $this->getJson("/admin/financial-disclosure/disbursements/{$disbursement->id}")
+            ->assertOk()
+            ->assertJsonPath('disbursement.dv_number', 'DV-HISTORY')
+            ->assertJsonPath('balance.effective_allocation', 1000)
+            ->assertJsonPath('balance.remaining_balance', 1000)
+            ->assertJsonCount(4, 'history');
+    }
+
+    public function test_disbursement_analytics_tab_loads_only_aggregates_from_authoritative_records(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $ps = $this->createAllocation([
+            'name' => 'Personal Services',
+            'category' => 'PS',
+            'amount_approved' => '1000.00',
+        ]);
+        $mooe = $this->createAllocation([
+            'name' => 'Operating Expenses',
+            'category' => 'MOOE',
+            'amount_approved' => '1000.00',
+        ]);
+
+        $this->createDisbursement($ps, ['amount' => '100.00', 'status' => 'Released', 'dv_number' => 'DV-AN-PS']);
+        $this->createDisbursement($mooe, ['amount' => '50.00', 'status' => 'Released', 'dv_number' => 'DV-AN-MOOE']);
+        $this->createDisbursement($ps, ['amount' => '75.00', 'status' => 'Approved', 'dv_number' => 'DV-AN-APPROVED']);
+        $this->createDisbursement($mooe, [
+            'amount' => '25.00',
+            'status' => 'Voided',
+            'dv_number' => 'DV-AN-REVERSED',
+            'reversed_at' => now(),
+            'reversal_reason' => 'Returned',
+        ]);
+
+        $this->get('/admin/financial-disclosure/disbursements?tab=analytics&period=monthly')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Disbursement')
+                ->where('disbursements', null)
+                ->where('projects', null)
+                ->where('history', null)
+                ->where('analytics.totals.actual_disbursed', 150)
+                ->where('analytics.totals.committed_funds', 75)
+                ->where('analytics.totals.reversal_amount', 25)
+                ->where('analytics.by_category', fn ($rows) => collect($rows)->firstWhere('key', 'PS')['amount'] === 100
+                    && collect($rows)->firstWhere('key', 'MOOE')['amount'] === 50)
+                ->where('analytics.by_fiscal_year', fn ($rows) => collect($rows)->firstWhere('key', '2026')['amount'] === 150)
+                ->where('analytics.by_status', fn ($rows) => collect($rows)->firstWhere('status', 'Released')['amount'] === 150));
+    }
+
+    public function test_disbursement_tabs_require_authentication_and_stay_barangay_isolated(): void
+    {
+        $this->get('/admin/financial-disclosure/disbursements')->assertRedirect(route('login'));
+
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $foreignContext = $this->financialContext();
+        $this->actingAs($foreignContext['admin']);
+        $foreignAllocation = $this->createAllocation([
+            'name' => 'Foreign Project',
+            'amount_approved' => '5000.00',
+        ]);
+        $foreignDisbursement = $this->createDisbursement($foreignAllocation, [
+            'amount' => '400.00',
+            'status' => 'Released',
+            'dv_number' => 'DV-FOREIGN',
+        ]);
+
+        $this->actingAs($context['admin']);
+
+        $this->getJson("/admin/financial-disclosure/disbursements/{$foreignDisbursement->id}")
+            ->assertNotFound();
+        $this->getJson("/admin/financial-disclosure/disbursements/projects/{$foreignAllocation->id}")
+            ->assertNotFound();
+        $this->get('/admin/financial-disclosure/disbursements?tab=history')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('history.total', 0)
+                ->where('history.data', fn ($rows) => collect($rows)->doesntContain(fn ($row) => ($row['entity_reference'] ?? null) === 'DV-FOREIGN')));
+    }
+
+    public function test_disbursement_index_provides_eligible_allocation_balances_for_the_form(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $funded = $this->createAllocation([
+            'name' => 'Funded Project',
+            'amount_approved' => '1000.00',
+        ]);
+        $committed = $this->createAllocation([
+            'name' => 'Committed Project',
+            'amount_approved' => '100.00',
+        ]);
+
+        DB::table('budget_amendments')->insert([
+            'id' => (string) Str::uuid(),
+            'allocation_id' => $funded->id,
+            'amount' => '250.00',
+            'reference_no' => 'AMD-DISB-POPUP',
+            'reason' => 'Approved augmentation',
+            'created_by' => $context['admin']->id,
+            'status' => 'Approved',
+            'effective_date' => '2026-11-01',
+            'created_at' => now(),
+        ]);
+
+        $this->createDisbursement($funded, [
+            'amount' => '200.00',
+            'status' => 'Released',
+            'dv_number' => 'DV-POPUP-RELEASED',
+        ]);
+        $this->createDisbursement($funded, [
+            'amount' => '300.00',
+            'status' => 'Approved',
+            'dv_number' => 'DV-POPUP-APPROVED',
+        ]);
+        $this->createDisbursement($committed, [
+            'amount' => '100.00',
+            'status' => 'Approved',
+            'dv_number' => 'DV-POPUP-COMMITTED',
+        ]);
+
+        $this->get('/admin/financial-disclosure/disbursements')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Disbursement')
+                ->where('allocationOptions', function ($options) use ($funded) {
+                    $row = collect($options)->firstWhere('id', (string) $funded->id);
+
+                    return $row !== null
+                        && $row['label'] === '2026 — Funded Project'
+                        && $row['status'] === 'Active'
+                        && (float) $row['effective_allocation'] === 1250.0
+                        && (float) $row['actual_disbursed'] === 200.0
+                        && (float) $row['outstanding_commitments'] === 300.0
+                        && (float) $row['remaining_balance'] === 1050.0
+                        && (float) $row['available_balance'] === 750.0
+                        && $row['eligible'] === true;
+                })
+                ->where('allocationOptions', function ($options) use ($committed) {
+                    $row = collect($options)->firstWhere('id', (string) $committed->id);
+
+                    return $row !== null
+                        && (float) $row['available_balance'] === 0.0
+                        && $row['eligible'] === false;
+                })
+                ->where('summary.total_allocated', 1350)
+                ->where('summary.total_disbursed', 200)
+                ->where('summary.committed_funds', 400));
+    }
+
+    public function test_disbursement_details_expose_linked_attachments_from_authoritative_endpoints(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        Storage::fake('local');
+
+        $allocation = $this->createAllocation(['amount_approved' => '500.00']);
+        $disbursement = $this->createDisbursement($allocation, [
+            'amount' => '100.00',
+            'status' => 'Released',
+            'dv_number' => 'DV-ATTACHMENT',
+        ]);
+
+        $this->post('/admin/financial-disclosure/attachments', [
+            'title' => 'Official receipt',
+            'record_type' => 'disbursement',
+            'record_id' => $disbursement->id,
+            'file' => UploadedFile::fake()->createWithContent('receipt.pdf', '%PDF-1.4 test'),
+        ])->assertRedirect()->assertSessionDoesntHaveErrors();
+
+        $attachment = FinancialAttachment::query()->firstOrFail();
+
+        $this->assertDatabaseHas('financial_attachments', [
+            'id' => $attachment->id,
+            'record_type' => 'disbursement',
+            'record_id' => $disbursement->id,
+            'uploaded_by' => $context['admin']->id,
+            'title' => 'Official receipt',
+        ]);
+        Storage::disk('local')->assertExists($attachment->file_path);
+        $this->assertFinancialAudit('attachment_uploaded', $attachment->id, 'Official receipt');
+
+        $response = $this->getJson("/admin/financial-disclosure/disbursements/{$disbursement->id}")
+            ->assertOk()
+            ->assertJsonPath('attachments.0.title', 'Official receipt')
+            ->assertJsonPath('attachments.0.uploaded_by', $context['admin']->name)
+            ->assertJsonCount(1, 'attachments');
+
+        $this->get($response->json('attachments.0.url'))->assertOk();
+        $this->get($response->json('attachments.0.download_url'))->assertOk();
+    }
+
     public function test_status_reports_use_authoritative_records_period_filters_and_audit_history(): void
     {
+        Carbon::setTestNow('2026-11-15 10:00:00');
         $context = $this->financialContext();
         $this->actingAs($context['admin']);
 
@@ -1094,6 +1774,8 @@ class FinancialDisclosureIntegrationTest extends TestCase
             ->assertInertia(fn ($page) => $page
                 ->where('summary.total_collections', 888)
                 ->where('summary.total_disbursements', 0));
+
+        Carbon::setTestNow();
     }
 
     public function test_resident_requested_month_selects_that_published_period(): void
@@ -1159,7 +1841,13 @@ class FinancialDisclosureIntegrationTest extends TestCase
             ->assertOk()
             ->streamedContent();
 
-        $this->assertStringContainsString("'-malicious-formula", $collectionsCsv);
+        $this->assertStringNotContainsString("'-malicious-formula", $collectionsCsv);
+
+        $rawCollectionsCsv = $this->get('/admin/financial-disclosure/status-reports/exports/collections?status=Verified')
+            ->assertOk()
+            ->streamedContent();
+
+        $this->assertStringContainsString("'-malicious-formula", $rawCollectionsCsv);
     }
 
     public function test_authorization_tenant_scope_and_staff_assignment_are_enforced(): void
@@ -1247,6 +1935,16 @@ class FinancialDisclosureIntegrationTest extends TestCase
             'or_number' => 'OR-EXPORT-PENDING',
             'status' => 'Pending',
         ]);
+        $this->createCollection([
+            'collection_date' => '2026-11-10',
+            'or_number' => 'OR-EXPORT-WAIVED',
+            'amount' => '0.00',
+            'is_waived' => true,
+            'waive_reason' => 'Approved waiver',
+            'status' => 'Verified',
+            'verified_by' => $context['verifier']->id,
+            'verified_at' => now(),
+        ]);
 
         $realizedCsv = $this->get('/admin/financial-disclosure/status-reports/exports/collections?year=2026&month=11')
             ->assertOk()
@@ -1254,6 +1952,7 @@ class FinancialDisclosureIntegrationTest extends TestCase
 
         $this->assertStringContainsString('OR-EXPORT-REALIZED', $realizedCsv);
         $this->assertStringNotContainsString('OR-EXPORT-PENDING', $realizedCsv);
+        $this->assertStringNotContainsString('OR-EXPORT-WAIVED', $realizedCsv);
         $this->assertStringContainsString('Realized collections', $realizedCsv);
 
         $rawCsv = $this->get('/admin/financial-disclosure/status-reports/exports/collections?year=2026&month=11&status=Pending')
@@ -1263,6 +1962,269 @@ class FinancialDisclosureIntegrationTest extends TestCase
         $this->assertStringContainsString('OR-EXPORT-PENDING', $rawCsv);
         $this->assertStringNotContainsString('OR-EXPORT-REALIZED', $rawCsv);
         $this->assertStringContainsString('Raw ledger (status: Pending)', $rawCsv);
+
+        $verifiedCsv = $this->get('/admin/financial-disclosure/status-reports/exports/collections?year=2026&month=11&status=Verified')
+            ->assertOk()
+            ->streamedContent();
+
+        $this->assertStringContainsString('OR-EXPORT-REALIZED', $verifiedCsv);
+        $this->assertStringContainsString('OR-EXPORT-WAIVED', $verifiedCsv);
+        $this->assertStringContainsString('Raw ledger (status: Verified)', $verifiedCsv);
+    }
+
+    public function test_annual_budget_funding_sources_drive_allocations_and_mandatory_fund_summary(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        app(FinancialBudgetService::class)->ensureStandardSources((int) $context['barangay']->id);
+
+        $sources = FinancialFundSource::query()
+            ->where('barangay_id', $context['barangay']->id)
+            ->whereIn('code', ['nta', 'share_in_taxes', 'local_revenue'])
+            ->get()
+            ->keyBy('code');
+
+        $this->post('/admin/financial-disclosure/annual-budgets', [
+            'fiscal_year' => 2026,
+            'approved_at' => '2026-01-10',
+            'official_reference' => 'Appropriation Ordinance No. 12-2026',
+            'approved_total' => '130000.00',
+            'funding_sources' => [
+                ['fund_source_id' => $sources['nta']->id, 'code' => 'nta', 'label' => $sources['nta']->label, 'original_amount' => '100000.00'],
+                ['fund_source_id' => $sources['share_in_taxes']->id, 'code' => 'share_in_taxes', 'label' => $sources['share_in_taxes']->label, 'original_amount' => '20000.00'],
+                ['fund_source_id' => $sources['local_revenue']->id, 'code' => 'local_revenue', 'label' => $sources['local_revenue']->label, 'original_amount' => '10000.00'],
+            ],
+        ])->assertRedirect();
+
+        $budget = DB::table('annual_budgets')->where('fiscal_year', 2026)->firstOrFail();
+        $this->assertEquals(130000, (float) $budget->original_total);
+
+        $auditContext = json_decode((string) DB::table('audit_logs')
+            ->where('event', 'financial_disclosure.annual_budget_created')
+            ->value('context'), true);
+        $this->assertSame('Appropriation Ordinance No. 12-2026', $auditContext['official_reference'] ?? null);
+        $this->assertSame('130000.00', $auditContext['approved_total'] ?? null);
+
+        $this->post('/admin/financial-disclosure/allocations', [
+            'fiscal_year' => 2026,
+            'annual_budget_id' => $budget->id,
+            'fund_source_id' => $sources['nta']->id,
+            'mandatory_fund_code' => 'development_fund',
+            'name' => 'Development Projects',
+            'fund_type' => '20% Development Fund',
+            'category' => 'CO',
+            'source' => $sources['nta']->label,
+            'amount_approved' => '20000.00',
+            'reference_no' => 'ALLOC-BUDGET-001',
+            'status' => 'Active',
+        ])->assertRedirect();
+
+        $this->post('/admin/financial-disclosure/allocations', [
+            'fiscal_year' => 2026,
+            'annual_budget_id' => $budget->id,
+            'fund_source_id' => $sources['nta']->id,
+            'name' => 'Excess Allocation',
+            'fund_type' => 'General Fund',
+            'category' => 'MOOE',
+            'source' => $sources['nta']->label,
+            'amount_approved' => '90000.00',
+            'reference_no' => 'ALLOC-BUDGET-002',
+            'status' => 'Active',
+        ])->assertRedirect()->assertSessionHasErrors('amount_approved');
+
+        $this->get('/admin/financial-disclosure/allocations?fiscal_year=2026')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->component('Admin/FinancialDisclosure/Allocation')
+                ->where('summary.has_annual_budget', true)
+                ->where('summary.original_budget', 130000)
+                ->where('summary.allocated_total', 20000)
+                ->where('summary.mandatory_funds', fn ($funds) => collect($funds)->contains(fn ($fund) => $fund['code'] === 'development_fund'
+                    && $fund['required_budget'] === 20000
+                    && $fund['actual_allocated_budget'] === 20000
+                    && $fund['compliance_status'] === 'Compliant')));
+    }
+
+    public function test_approved_disbursements_reserve_balance_and_effective_amendments_are_enforced(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        $allocation = $this->createAllocation(['amount_approved' => '1000.00']);
+
+        $first = $this->createDisbursement($allocation, [
+            'amount' => '400.00',
+            'dv_number' => 'DV-RESERVE-001',
+        ]);
+
+        $this->post("/admin/financial-disclosure/disbursements/{$first->id}/approve")->assertRedirect();
+
+        $this->post('/admin/financial-disclosure/disbursements', [
+            'disbursement_date' => '2026-11-10',
+            'allocation_id' => $allocation->id,
+            'payee' => 'Second Supplier',
+            'purpose' => 'Office supplies',
+            'amount' => '700.00',
+            'dv_number' => 'DV-RESERVE-002',
+        ])->assertRedirect()->assertSessionHasErrors('amount');
+
+        $this->post("/admin/financial-disclosure/disbursements/{$first->id}/release")->assertRedirect();
+
+        $this->post("/admin/financial-disclosure/allocations/{$allocation->id}/amendments", [
+            'amount' => '-700.00',
+            'effective_date' => '2026-11-20',
+            'reference_no' => 'AMD-EFFECTIVE-001',
+            'reason' => 'Reduction below committed balance',
+        ])->assertRedirect()->assertSessionHasErrors('amount');
+
+        $this->post("/admin/financial-disclosure/allocations/{$allocation->id}/amendments", [
+            'amount' => '-200.00',
+            'effective_date' => '2026-11-20',
+            'reference_no' => 'AMD-EFFECTIVE-002',
+            'reason' => 'Approved reduction',
+        ])->assertRedirect();
+
+        $this->getJson("/admin/financial-disclosure/allocations/{$allocation->id}")
+            ->assertOk()
+            ->assertJsonPath('balance.amendments', -200)
+            ->assertJsonPath('balance.used', 400)
+            ->assertJsonPath('balance.remaining', 400)
+            ->assertJsonPath('balance.available_for_disbursement', 400);
+    }
+
+    public function test_mandatory_fund_rules_are_pending_before_effective_fiscal_year(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        $this->createAllocation([
+            'fiscal_year' => 2025,
+            'amount_approved' => '1000.00',
+        ]);
+
+        $this->get('/admin/financial-disclosure/allocations?fiscal_year=2025')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('summary.mandatory_funds', fn ($funds) => collect($funds)->contains(fn ($fund) => $fund['code'] === 'development_fund'
+                    && $fund['compliance_status'] === 'Pending/Unverified'
+                    && $fund['is_verified'] === false)));
+    }
+
+    public function test_annual_budget_requires_official_approval_details_and_exact_totals(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        $this->get('/admin/financial-disclosure/allocations?fiscal_year=2030')->assertOk();
+
+        $sources = FinancialFundSource::query()
+            ->where('barangay_id', $context['barangay']->id)
+            ->whereIn('code', ['nta', 'share_in_taxes'])
+            ->get()
+            ->keyBy('code');
+
+        $this->post('/admin/financial-disclosure/annual-budgets', [
+            'fiscal_year' => 2030,
+            'approved_at' => '',
+            'official_reference' => '',
+            'approved_total' => '125000.00',
+            'funding_sources' => [
+                ['fund_source_id' => $sources['nta']->id, 'original_amount' => '100000.00'],
+                ['fund_source_id' => $sources['share_in_taxes']->id, 'original_amount' => '25000.00'],
+            ],
+        ])->assertRedirect()->assertSessionHasErrors([
+            'approved_at',
+            'official_reference',
+        ]);
+
+        $this->post('/admin/financial-disclosure/annual-budgets', [
+            'fiscal_year' => 2030,
+            'approved_at' => '2030-01-10',
+            'official_reference' => 'Appropriation Ordinance No. 1-2030',
+            'approved_total' => '100000.00',
+            'funding_sources' => [
+                ['fund_source_id' => $sources['nta']->id, 'original_amount' => '100000.00'],
+                ['fund_source_id' => $sources['share_in_taxes']->id, 'original_amount' => '25000.00'],
+            ],
+        ])->assertRedirect()->assertSessionHasErrors('approved_total');
+
+        $this->assertSame(0, DB::table('annual_budgets')->where('fiscal_year', 2030)->count());
+    }
+
+    public function test_annual_budget_rejects_foreign_and_duplicate_funding_sources(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+        $this->get('/admin/financial-disclosure/allocations?fiscal_year=2031')->assertOk();
+
+        $ownSource = FinancialFundSource::query()
+            ->where('barangay_id', $context['barangay']->id)
+            ->where('code', 'nta')
+            ->firstOrFail();
+
+        $otherBarangay = $this->createBarangay('Foreign Barangay', 'FD-FOREIGN-'.Str::upper(Str::random(4)));
+        $foreignSource = FinancialFundSource::create([
+            'barangay_id' => $otherBarangay->id,
+            'code' => 'nta',
+            'label' => 'Foreign NTA',
+            'is_standard' => true,
+            'is_active' => true,
+            'created_by' => $context['admin']->id,
+        ]);
+
+        $this->post('/admin/financial-disclosure/annual-budgets', [
+            'fiscal_year' => 2031,
+            'approved_at' => '2031-01-10',
+            'official_reference' => 'Appropriation Ordinance No. 1-2031',
+            'approved_total' => '100000.00',
+            'funding_sources' => [
+                ['fund_source_id' => $foreignSource->id, 'original_amount' => '50000.00'],
+                ['fund_source_id' => $ownSource->id, 'original_amount' => '50000.00'],
+            ],
+        ])->assertRedirect()->assertSessionHasErrors('funding_sources.0.fund_source_id');
+
+        $this->assertSame(0, DB::table('annual_budgets')->where('fiscal_year', 2031)->count());
+        $this->assertDatabaseHas('financial_fund_sources', [
+            'id' => $foreignSource->id,
+            'barangay_id' => $otherBarangay->id,
+        ]);
+
+        $this->post('/admin/financial-disclosure/annual-budgets', [
+            'fiscal_year' => 2031,
+            'approved_at' => '2031-01-10',
+            'official_reference' => 'Appropriation Ordinance No. 1-2031',
+            'approved_total' => '100000.00',
+            'funding_sources' => [
+                ['fund_source_id' => $ownSource->id, 'original_amount' => '50000.00'],
+                ['fund_source_id' => $ownSource->id, 'original_amount' => '50000.00'],
+            ],
+        ])->assertRedirect()->assertSessionHasErrors('funding_sources');
+
+        $this->assertSame(0, DB::table('annual_budgets')->where('fiscal_year', 2031)->count());
+    }
+
+    public function test_funding_source_options_are_scoped_to_current_barangay_and_unique(): void
+    {
+        $context = $this->financialContext();
+        $this->actingAs($context['admin']);
+
+        $otherBarangay = $this->createBarangay('Other Source Barangay', 'FD-OTHER-SOURCE-'.Str::upper(Str::random(4)));
+        FinancialFundSource::create([
+            'barangay_id' => $otherBarangay->id,
+            'code' => 'nta',
+            'label' => 'Foreign NTA',
+            'is_standard' => true,
+            'is_active' => true,
+            'created_by' => $context['admin']->id,
+        ]);
+
+        $this->get('/admin/financial-disclosure/allocations?fiscal_year=2032')
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('filterOptions.fund_sources', fn ($sources) => collect($sources)->count() === 4
+                    && collect($sources)->pluck('code')->unique()->count() === 4
+                    && ! collect($sources)->contains(fn ($source) => $source['label'] === 'Foreign NTA')));
+
+        $this->getJson('/admin/financial-disclosure/annual-budgets?fiscal_year=2032')
+            ->assertOk()
+            ->assertJsonCount(4, 'fundSources');
     }
 
     private function financialContext(): array

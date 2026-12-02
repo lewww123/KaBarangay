@@ -1,3 +1,5 @@
+import type { OfflineSessionPayload } from '@/lib/offlineSession';
+
 export type OfflineCertificateForm = {
     certificate_id: string;
     purpose: string;
@@ -49,7 +51,7 @@ type CertificateStore = {
     list(): Promise<LocalCertificateRequest[]>;
     saveDraft(form: OfflineCertificateForm, id?: string): Promise<string>;
     queue(id: string): Promise<void>;
-    sync(): Promise<SyncResult>;
+    sync(session?: OfflineSessionPayload): Promise<SyncResult>;
 };
 
 export async function offlineCertificateStore(): Promise<CertificateStore> {

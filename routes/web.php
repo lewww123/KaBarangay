@@ -5,14 +5,22 @@ use App\Http\Controllers\Admin\AuditLogController;
 use App\Http\Controllers\Admin\CertificateRequestController as AdminCertificateRequestController;
 use App\Http\Controllers\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Admin\EmergencyContactController as AdminEmergencyContactController;
+use App\Http\Controllers\Admin\FamilyController as AdminFamilyController;
 use App\Http\Controllers\Admin\FinancialDisclosure\AllocationController as FinancialDisclosureAllocationController;
 use App\Http\Controllers\Admin\FinancialDisclosure\CollectionController as FinancialDisclosureCollectionController;
 use App\Http\Controllers\Admin\FinancialDisclosure\DisbursementController as FinancialDisclosureDisbursementController;
+use App\Http\Controllers\Admin\FinancialDisclosure\FinancialAssistanceController as FinancialDisclosureFinancialAssistanceController;
+use App\Http\Controllers\Admin\FinancialDisclosure\SupplierController as FinancialDisclosureSupplierController;
 use App\Http\Controllers\Admin\FinancialDisclosure\FinancialAttachmentController as FinancialDisclosureAttachmentController;
+use App\Http\Controllers\Admin\FinancialDisclosure\FinancialBudgetController as FinancialDisclosureBudgetController;
 use App\Http\Controllers\Admin\FinancialDisclosure\StatusAndReportsController as FinancialDisclosureStatusAndReportsController;
 use App\Http\Controllers\Admin\HouseholdController as AdminHouseholdController;
+use App\Http\Controllers\Admin\HouseholdDirectorySearchController;
+use App\Http\Controllers\Admin\IncomeProfileController as AdminIncomeProfileController;
+use App\Http\Controllers\Admin\MemberDirectorySearchController;
 use App\Http\Controllers\Admin\OrgChartController as AdminOrgChartController;
 use App\Http\Controllers\Admin\PopulationController;
+use App\Http\Controllers\Admin\ProfilingController as AdminProfilingController;
 use App\Http\Controllers\Admin\ReportsController;
 use App\Http\Controllers\Admin\ResidentController as AdminResidentController;
 use App\Http\Controllers\Admin\ResidentRegistrationController;
@@ -31,12 +39,14 @@ use App\Http\Controllers\Clerk\CertificateRequestController as ClerkCertificateR
 use App\Http\Controllers\Clerk\CitizenCharterController as ClerkCitizenCharterController;
 use App\Http\Controllers\Clerk\DisbursementDocumentController as ClerkDisbursementDocumentController;
 use App\Http\Controllers\Clerk\OrgChartController as ClerkOrgChartController;
+use App\Http\Controllers\Clerk\RecordVerificationController;
 use App\Http\Controllers\ClerkController;
 use App\Http\Controllers\Lupon\LuponCaseController;
 use App\Http\Controllers\Lupon\LuponComplaintController;
 use App\Http\Controllers\Lupon\LuponDocumentController;
 use App\Http\Controllers\Lupon\LuponEvidenceController;
 use App\Http\Controllers\Lupon\LuponHearingController;
+use App\Http\Controllers\Lupon\LuponPortalController;
 use App\Http\Controllers\Lupon\LuponSettlementController;
 use App\Http\Controllers\LuponController;
 use App\Http\Controllers\OfflineAccessController;
@@ -323,6 +333,7 @@ Route::prefix('resident')->name('resident.')->group(function () {
 
         Route::get('/certificates', [CertificateRequestController::class, 'index'])->name('certificates');
         Route::post('/certificates', [CertificateRequestController::class, 'store'])->middleware('throttle:10,1')->name('certificates.store');
+        Route::post('/certificates/{certificateRequest}/cancel', [CertificateRequestController::class, 'cancel'])->name('certificates.cancel');
         Route::get('/certificates/offline-context', [OfflineCertificateController::class, 'context'])->name('certificates.offline-context');
         Route::post('/certificates/sync', [OfflineCertificateController::class, 'sync'])->middleware('throttle:10,1')->name('certificates.sync');
 
@@ -522,6 +533,15 @@ Route::group(['domain' => config('app.staff_domain')], function () {
             ->middleware(['role:admin,clerk', 'throttle:120,1'])
             ->name('admin.residents.search');
 
+        Route::middleware(['role:admin,clerk', 'throttle:120,1'])->prefix('admin')->name('admin.')->group(function () {
+            Route::get('/households/smart-search', [HouseholdDirectorySearchController::class, '__invoke'])
+                ->name('households.smart-search');
+            Route::get('/households/{household}/members', [MemberDirectorySearchController::class, 'householdMembers'])
+                ->name('households.members.index');
+            Route::get('/families/{family}/members', [MemberDirectorySearchController::class, 'familyMembers'])
+                ->name('families.members.index');
+        });
+
         /*
         |--------------------------------------------------------------------------
         | Staff QR Token Verification API (for Attendance & Claiming)
@@ -669,6 +689,40 @@ Route::group(['domain' => config('app.staff_domain')], function () {
             Route::delete('/households/{household}/members/{resident}', [AdminHouseholdController::class, 'removeMember'])->name('households.members.remove');
             Route::post('/households/{household}/members/{resident}/transfer', [AdminHouseholdController::class, 'transferMember'])->name('households.members.transfer');
 
+            // Family Management
+            Route::get('/families', [AdminFamilyController::class, 'index'])->name('families.index');
+            Route::post('/families', [AdminFamilyController::class, 'store'])->name('families.store');
+            Route::get('/families/{family}', [AdminFamilyController::class, 'show'])->name('families.show');
+            Route::match(['put', 'patch'], '/families/{family}', [AdminFamilyController::class, 'update'])->name('families.update');
+            Route::post('/families/{family}/members', [AdminFamilyController::class, 'assignMember'])->name('families.members.add');
+            Route::delete('/families/{family}/members/{resident}', [AdminFamilyController::class, 'removeMember'])->name('families.members.remove');
+            Route::patch('/families/{family}/members/{resident}/relationship', [AdminFamilyController::class, 'updateRelationship'])->name('families.members.relationship');
+            Route::patch('/families/{family}/head', [AdminFamilyController::class, 'changeHead'])->name('families.head.update');
+            Route::post('/families/{family}/members/{resident}/transfer', [AdminFamilyController::class, 'transferMember'])->name('families.members.transfer');
+            Route::post('/families/{family}/transfer-household', [AdminFamilyController::class, 'transferHousehold'])->name('families.household.transfer');
+            Route::post('/families/{family}/archive', [AdminFamilyController::class, 'archive'])->name('families.archive');
+            Route::post('/families/{family}/restore', [AdminFamilyController::class, 'restore'])->name('families.restore');
+            Route::get('/families/{family}/history', [AdminFamilyController::class, 'history'])->name('families.history');
+
+            // Community Profiling
+            Route::get('/profiling/definitions', [AdminProfilingController::class, 'definitions'])->name('profiling.definitions');
+            Route::get('/profiling/households/{household}', [AdminProfilingController::class, 'household'])->name('profiling.households.show');
+            Route::get('/profiling/families/{family}', [AdminProfilingController::class, 'family'])->name('profiling.families.show');
+            Route::get('/profiling/residents/{resident}', [AdminProfilingController::class, 'resident'])->name('profiling.residents.show');
+            Route::get('/profiling/aggregates', [AdminProfilingController::class, 'aggregates'])->name('profiling.aggregates');
+            Route::get('/profiling/aggregates/residents', [AdminProfilingController::class, 'aggregateResidents'])->name('profiling.aggregates.residents');
+            Route::get('/profiling/rbim-members', [AdminProfilingController::class, 'rbimMembers'])->name('profiling.rbim-members');
+            Route::get('/profiling/completion', [AdminProfilingController::class, 'completion'])->name('profiling.completion');
+            Route::get('/profiling/history', [AdminProfilingController::class, 'history'])->name('profiling.history');
+            Route::put('/profiling/values/batch', [AdminProfilingController::class, 'storeBatch'])->name('profiling.values.batch.save');
+            Route::put('/profiling/values', [AdminProfilingController::class, 'store'])->name('profiling.values.save');
+            Route::delete('/profiling/values', [AdminProfilingController::class, 'clear'])->name('profiling.values.clear');
+            Route::put('/income/profiles', [AdminIncomeProfileController::class, 'store'])->name('income.profiles.save');
+            Route::get('/income/residents/{resident}/profile', [AdminIncomeProfileController::class, 'residentProfile'])->name('income.residents.profile');
+            Route::get('/income/aggregates', [AdminIncomeProfileController::class, 'aggregates'])->name('income.aggregates');
+            Route::get('/income/families/{family}/summary', [AdminIncomeProfileController::class, 'familySummary'])->name('income.families.summary');
+            Route::get('/income/households/{household}/summary', [AdminIncomeProfileController::class, 'householdSummary'])->name('income.households.summary');
+
             // Resident Registrations
             Route::get('/residents', [ResidentRegistrationController::class, 'index'])->name('residents');
             Route::get('/resident-registrations/pending', [ResidentRegistrationController::class, 'pendingAccounts'])->name('residents.registrations.pending');
@@ -704,8 +758,30 @@ Route::group(['domain' => config('app.staff_domain')], function () {
 
             Route::get('/audit-log', [AuditLogController::class, 'index'])->name('audit-log');
             Route::get('/reports', [ReportsController::class, 'index'])->name('reports');
+            Route::get('/reports/legacy', [ReportsController::class, 'legacy'])->name('reports.legacy');
             Route::get('/reports/export', [ReportsController::class, 'export'])->name('reports.export');
+            Route::get('/reports/profiling/preview', [ReportsController::class, 'profilingPreview'])->name('reports.profiling.preview');
+            Route::get('/reports/profiling/table', [ReportsController::class, 'profilingTable'])->name('reports.profiling.table');
+            Route::get('/reports/profiling/export-excel', [ReportsController::class, 'profilingExportExcel'])->name('reports.profiling.export-excel');
+            Route::get('/reports/certificates/revenue/details', [ReportsController::class, 'revenueDetails'])->name('reports.certificates.revenue.details');
+            Route::get('/reports/certificates/released/details', [ReportsController::class, 'releasedDetails'])->name('reports.certificates.released.details');
+            Route::get('/reports/certificates/revenue/preview', [ReportsController::class, 'revenuePreview'])->name('reports.certificates.revenue.preview');
+            Route::get('/reports/certificates/released/preview', [ReportsController::class, 'releasedPreview'])->name('reports.certificates.released.preview');
+            Route::get('/reports/certificates/revenue/export-excel', [ReportsController::class, 'revenueExportExcel'])->name('reports.certificates.revenue.export-excel');
+            Route::get('/reports/certificates/released/export-excel', [ReportsController::class, 'releasedExportExcel'])->name('reports.certificates.released.export-excel');
+            Route::get('/reports/certificates/released/{certificateRequest}/certificate', [ReportsController::class, 'releasedCertificateView'])->name('reports.certificates.released.certificate');
+            Route::get('/reports/certificates/released/{certificateRequest}/reprint', [ReportsController::class, 'releasedCertificateReprint'])->name('reports.certificates.released.reprint');
+            Route::get('/reports/certificates/released/{certificateRequest}/pdf', [ReportsController::class, 'releasedCertificatePdf'])->name('reports.certificates.released.pdf');
+            Route::get('/reports/certificates/released/{certificateRequest}/payment', [ReportsController::class, 'releasedCertificatePayment'])->name('reports.certificates.released.payment');
+            Route::get('/reports/certificates/released/{certificateRequest}/status-history', [ReportsController::class, 'releasedCertificateStatusHistory'])->name('reports.certificates.released.status-history');
+            Route::get('/reports/center/{reportKey}/data', [ReportsController::class, 'centerData'])->where('reportKey', '[a-z0-9_]+')->middleware('throttle:240,1')->name('reports.center.data');
+            Route::get('/reports/center/{reportKey}/preview', [ReportsController::class, 'centerPreview'])->where('reportKey', '[a-z0-9_]+')->middleware('throttle:60,1')->name('reports.center.preview');
+            Route::get('/reports/center/{reportKey}/export-excel', [ReportsController::class, 'centerExportExcel'])->where('reportKey', '[a-z0-9_]+')->middleware('throttle:30,1')->name('reports.center.export-excel');
+            Route::get('/record-verification/{sourceType}/{sourceId}', [RecordVerificationController::class, 'show'])->name('record-verification.show');
+            Route::post('/record-verification/{sourceType}/{sourceId}/decision', [RecordVerificationController::class, 'decide'])->name('record-verification.decide');
             Route::get('/population', [PopulationController::class, 'index'])->name('population');
+            Route::get('/population/drilldown', [PopulationController::class, 'drilldown'])->name('population.drilldown');
+            Route::get('/population/trends', [PopulationController::class, 'trends'])->name('population.trends');
 
             Route::prefix('financial-disclosure')->name('financial-disclosure.')->group(function () {
                 Route::get('/allocations', [FinancialDisclosureAllocationController::class, 'index'])->name('allocations.index');
@@ -714,8 +790,20 @@ Route::group(['domain' => config('app.staff_domain')], function () {
                 Route::match(['put', 'patch'], '/allocations/{allocation}', [FinancialDisclosureAllocationController::class, 'update'])->whereUuid('allocation')->name('allocations.update');
                 Route::post('/allocations/{allocation}/amendments', [FinancialDisclosureAllocationController::class, 'storeAmendment'])->whereUuid('allocation')->name('allocations.amendments.store');
 
+                Route::get('/annual-budgets', [FinancialDisclosureBudgetController::class, 'index'])->name('annual-budgets.index');
+                Route::post('/annual-budgets', [FinancialDisclosureBudgetController::class, 'store'])->name('annual-budgets.store');
+                Route::post('/fund-sources', [FinancialDisclosureBudgetController::class, 'storeFundSource'])->name('fund-sources.store');
+                Route::post('/annual-budgets/{annualBudget}/amendments', [FinancialDisclosureBudgetController::class, 'storeAmendment'])->whereUuid('annualBudget')->name('annual-budgets.amendments.store');
+                Route::get('/budget-summary', [FinancialDisclosureBudgetController::class, 'summary'])->name('budget-summary');
+
                 Route::get('/collections', [FinancialDisclosureCollectionController::class, 'index'])->name('collections.index');
                 Route::post('/collections', [FinancialDisclosureCollectionController::class, 'store'])->name('collections.store');
+                Route::get('/collections/certificates/report/overall', [FinancialDisclosureCollectionController::class, 'overallCertificateReport'])->name('collections.certificates.report.overall');
+                Route::get('/collections/certificates/report/overall/export-excel', [FinancialDisclosureCollectionController::class, 'overallCertificateReportExcel'])->name('collections.certificates.report.overall.export-excel');
+                Route::get('/collections/certificates/report/types/{certificateType}', [FinancialDisclosureCollectionController::class, 'detailedCertificateReport'])->where('certificateType', 'certificate:[0-9]+|type:[a-z0-9-]+')->name('collections.certificates.report.types');
+                Route::get('/collections/certificates/report/types/{certificateType}/export-excel', [FinancialDisclosureCollectionController::class, 'detailedCertificateReportExcel'])->where('certificateType', 'certificate:[0-9]+|type:[a-z0-9-]+')->name('collections.certificates.report.types.export-excel');
+                Route::get('/collections/certificate-types/{certificateType}', [FinancialDisclosureCollectionController::class, 'certificateTypeDetails'])->where('certificateType', 'certificate:[0-9]+|type:[a-z0-9-]+')->name('collections.certificate-types.details');
+                Route::get('/collections/income-sources/{incomeSource}', [FinancialDisclosureCollectionController::class, 'incomeSourceDetails'])->where('incomeSource', 'certificate_fees|grants_donations|service_fees|local_revenue|other_income')->name('collections.income-sources.details');
                 Route::get('/collections/{collection}', [FinancialDisclosureCollectionController::class, 'show'])->whereUuid('collection')->name('collections.show');
                 Route::match(['put', 'patch'], '/collections/{collection}', [FinancialDisclosureCollectionController::class, 'update'])->whereUuid('collection')->name('collections.update');
                 Route::post('/collections/{collection}/verify', [FinancialDisclosureCollectionController::class, 'verify'])->whereUuid('collection')->name('collections.verify');
@@ -723,15 +811,27 @@ Route::group(['domain' => config('app.staff_domain')], function () {
 
                 Route::get('/disbursements', [FinancialDisclosureDisbursementController::class, 'index'])->name('disbursements.index');
                 Route::post('/disbursements', [FinancialDisclosureDisbursementController::class, 'store'])->name('disbursements.store');
+                Route::get('/disbursements/projects/{project}', [FinancialDisclosureDisbursementController::class, 'project'])->whereUuid('project')->name('disbursements.projects.show');
                 Route::get('/disbursements/{disbursement}', [FinancialDisclosureDisbursementController::class, 'show'])->whereUuid('disbursement')->name('disbursements.show');
                 Route::match(['put', 'patch'], '/disbursements/{disbursement}', [FinancialDisclosureDisbursementController::class, 'update'])->whereUuid('disbursement')->name('disbursements.update');
                 Route::post('/disbursements/{disbursement}/approve', [FinancialDisclosureDisbursementController::class, 'approve'])->whereUuid('disbursement')->name('disbursements.approve');
                 Route::post('/disbursements/{disbursement}/release', [FinancialDisclosureDisbursementController::class, 'release'])->whereUuid('disbursement')->name('disbursements.release');
                 Route::post('/disbursements/{disbursement}/void', [FinancialDisclosureDisbursementController::class, 'void'])->whereUuid('disbursement')->name('disbursements.void');
 
+                Route::get('/disbursements/suppliers/list', [FinancialDisclosureSupplierController::class, 'index'])->name('disbursements.suppliers.index');
+                Route::post('/disbursements/suppliers', [FinancialDisclosureSupplierController::class, 'store'])->name('disbursements.suppliers.store');
+                Route::get('/disbursements/suppliers/{supplier}', [FinancialDisclosureSupplierController::class, 'show'])->whereUuid('supplier')->name('disbursements.suppliers.show');
+                Route::match(['put', 'patch'], '/disbursements/suppliers/{supplier}', [FinancialDisclosureSupplierController::class, 'update'])->whereUuid('supplier')->name('disbursements.suppliers.update');
+
+                Route::get('/disbursements/assistance/residents/search', [FinancialDisclosureFinancialAssistanceController::class, 'searchResidents'])->name('disbursements.assistance.residents.search');
+                Route::get('/disbursements/assistance/residents/{resident}/history', [FinancialDisclosureFinancialAssistanceController::class, 'beneficiaryHistory'])->whereNumber('resident')->name('disbursements.assistance.residents.history');
+                Route::get('/disbursements/assistance/reports/{type}', [FinancialDisclosureFinancialAssistanceController::class, 'report'])
+                    ->where('type', 'master-list|summary-type|summary-sector|beneficiary-history|monthly|supplier-master-list|supplier-transactions')
+                    ->name('disbursements.assistance.reports');
+
                 Route::get('/status-reports', [FinancialDisclosureStatusAndReportsController::class, 'index'])->name('status-reports.index');
                 Route::get('/status-reports/exports/{type}', [FinancialDisclosureStatusAndReportsController::class, 'export'])
-                    ->where('type', 'collections|disbursements|allocations|status-of-funds')
+                    ->where('type', 'collections|disbursements|allocations|status-of-funds|budget-utilization|mandatory-funds')
                     ->name('status-reports.export');
                 Route::post('/status-reports/publication', [FinancialDisclosureStatusAndReportsController::class, 'publication'])->name('status-reports.publication');
 
@@ -783,18 +883,21 @@ Route::group(['domain' => config('app.staff_domain')], function () {
             // Certificate request processing is Clerk work. Administrators have
             // aggregate monitoring only at /admin/certificates.
             Route::get('/certificates', [ClerkCertificateRequestController::class, 'index'])->name('certificates.page');
+            Route::post('/certificates/requests', [ClerkCertificateRequestController::class, 'store'])->name('certificates.requests.store');
             Route::get('/certificates/requests/{certificateRequest}', [ClerkCertificateRequestController::class, 'show'])->name('certificates.requests.show');
             Route::get('/certificates/issuances/{issuance}', [ClerkCertificateRequestController::class, 'showIssuance'])->name('certificates.issuances.show');
             Route::get('/certificates/issuances/{issuance}/reprint', [CertificateController::class, 'reprint'])->name('certificates.issuances.reprint');
             Route::patch('/certificates/requests/{certificateRequest}', [ClerkCertificateRequestController::class, 'updateDetails'])->name('certificates.requests.update');
             Route::patch('/certificates/requests/{certificateRequest}/assess-fee', [ClerkCertificateRequestController::class, 'assessFee'])->name('certificates.requests.assess-fee');
+            Route::post('/certificates/requests/{certificateRequest}/request-payment', [ClerkCertificateRequestController::class, 'requestPayment'])->name('certificates.requests.request-payment');
             Route::patch('/certificates/requests/{certificateRequest}/status', [ClerkCertificateRequestController::class, 'updateStatus'])->name('certificates.requests.status');
+            Route::patch('/certificates/requests/{certificateRequest}/no-derogatory-review', [ClerkCertificateRequestController::class, 'updateNoDerogatoryReview'])->name('certificates.requests.no-derogatory-review');
             Route::post('/certificates/requests/{certificateRequest}/confirm-payment', [ClerkCertificateRequestController::class, 'confirmPayment'])->name('certificates.requests.confirm-payment');
             Route::post('/certificates/requests/{certificateRequest}/release', [ClerkCertificateRequestController::class, 'confirmRelease'])->name('certificates.requests.release');
             Route::get('/certificates/sicsican-indigency-artwork', [CertificateController::class, 'sicsicanIndigencyArtwork']);
-        Route::get('/certificates/sicsican-certification-artwork', [CertificateController::class, 'sicsicanCertificationArtwork']);
-        Route::get('/certificates/sicsican-reference-artwork', [CertificateController::class, 'sicsicanReferenceArtwork']);
-        Route::get('/certificates/sicsican-artwork', [CertificateController::class, 'sicsicanArtwork']);
+            Route::get('/certificates/sicsican-certification-artwork', [CertificateController::class, 'sicsicanCertificationArtwork']);
+            Route::get('/certificates/sicsican-reference-artwork', [CertificateController::class, 'sicsicanReferenceArtwork']);
+            Route::get('/certificates/sicsican-artwork', [CertificateController::class, 'sicsicanArtwork']);
             Route::get('/certificates/control-number', [CertificateController::class, 'nextControlNumber'])->name('certificates.control-number');
             Route::post('/generate-certificate', [CertificateController::class, 'generate'])->name('certificates.generate');
             Route::post('/certificates/preview', [CertificateController::class, 'preview'])->name('certificates.preview');
@@ -976,7 +1079,7 @@ Route::group(['domain' => config('app.staff_domain')], function () {
             Route::patch('/evidence/{evidence}/visibility', [LuponEvidenceController::class, 'share'])->name('evidence.visibility');
             Route::post('/cases/{case}/evidence', [LuponEvidenceController::class, 'store'])->name('evidence.store');
             Route::post('/cases/{case}/documents', [LuponDocumentController::class, 'generate'])->name('documents.generate');
-            Route::get('/documents', [\App\Http\Controllers\Lupon\LuponPortalController::class, 'index'])->defaults('module', 'documents')->name('document-center');
+            Route::get('/documents', [LuponPortalController::class, 'index'])->defaults('module', 'documents')->name('document-center');
             Route::get('/documents/{document}', [LuponDocumentController::class, 'download'])->name('documents.download');
             Route::get('/documents/{document}/preview', [LuponDocumentController::class, 'download'])->name('documents.preview');
             Route::post('/documents/{document}/serve', [LuponDocumentController::class, 'serve'])->name('documents.serve');
@@ -985,11 +1088,11 @@ Route::group(['domain' => config('app.staff_domain')], function () {
             Route::post('/cases/{case}/extend-conciliation', [LuponDocumentController::class, 'extend'])->name('cases.extend');
             Route::get('/payments', [LuponComplaintController::class, 'index'])->name('payments')->defaults('queueMode', 'payments');
             foreach (['pangkat', 'arbitration', 'records'] as $module) {
-                Route::get('/'.$module, [\App\Http\Controllers\Lupon\LuponPortalController::class, 'index'])->defaults('module', $module)->name($module.'.index');
+                Route::get('/'.$module, [LuponPortalController::class, 'index'])->defaults('module', $module)->name($module.'.index');
             }
-            Route::get('/reports', [\App\Http\Controllers\Lupon\LuponPortalController::class, 'reports'])->name('reports');
-            Route::get('/profile', [\App\Http\Controllers\Lupon\LuponPortalController::class, 'profile'])->name('profile');
-            Route::post('/cases/{case}/proceedings', [\App\Http\Controllers\Lupon\LuponPortalController::class, 'proceeding'])->name('proceedings.store');
+            Route::get('/reports', [LuponPortalController::class, 'reports'])->name('reports');
+            Route::get('/profile', [LuponPortalController::class, 'profile'])->name('profile');
+            Route::post('/cases/{case}/proceedings', [LuponPortalController::class, 'proceeding'])->name('proceedings.store');
             Route::post('/documents/{document}/issue', [LuponDocumentController::class, 'issue'])->name('documents.issue');
             // Lupon Case Management
             Route::get('/cases', [LuponCaseController::class, 'index'])->name('cases.index');
@@ -1011,6 +1114,3 @@ Route::group(['domain' => config('app.staff_domain')], function () {
         });
     });
 });
-
-
-

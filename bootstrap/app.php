@@ -5,6 +5,7 @@ use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\ResidentAuth;
 use App\Http\Middleware\SecurityHeaders;
 use App\Support\OfflineDegraded;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -78,5 +79,16 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return OfflineDegraded::respond($request, $exception);
         });
+    })
+    ->withSchedule(function (Schedule $schedule): void {
+        if (! (bool) config('population.snapshot.schedule_enabled', false)) {
+            return;
+        }
+
+        $schedule->command('population:snapshot')
+            ->dailyAt((string) config('population.snapshot.run_time', '23:59'))
+            ->timezone((string) config('population.snapshot.timezone', 'Asia/Manila'))
+            ->withoutOverlapping()
+            ->onOneServer();
     })
     ->create();

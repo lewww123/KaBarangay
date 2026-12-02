@@ -7,9 +7,23 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
+use Illuminate\Support\Facades\Schema;
 
 class Announcement extends Model
 {
+    use SoftDeletes;
+
+    protected function performDeleteOnModel(): void
+    {
+        if (! Schema::hasColumn($this->getTable(), 'deleted_at')) {
+            throw new \RuntimeException('Announcement deletion is blocked because the deleted_at column is unavailable. Run the approved soft-delete migration before deleting announcements.');
+        }
+
+        $this->runSoftDelete();
+    }
+
     public const IMPORTANCE_LOW = 'low';
 
     public const IMPORTANCE_NORMAL = 'normal';

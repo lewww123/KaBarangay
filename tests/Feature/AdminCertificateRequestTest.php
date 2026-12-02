@@ -558,11 +558,13 @@ class AdminCertificateRequestTest extends TestCase
             'business_address',
             'additional_details',
             'details',
+            'public_meta',
             'status',
-            'admin_note',
             'submitted_at',
+            'status_history',
         ], array_keys($row));
 
+        $this->assertArrayNotHasKey('admin_note', $row);
         $this->assertSame(['name', 'resident_number'], array_keys($row['resident']));
         $this->assertArrayNotHasKey('mobile', $row['resident']);
         $this->assertArrayNotHasKey('email', $row['resident']);
@@ -577,12 +579,12 @@ class AdminCertificateRequestTest extends TestCase
 
         $canonical = [
             'Pending',
-            'Needs Action',
-            'For Payment',
             'Processing',
+            'For Payment',
             'Ready for Claim',
             'Released',
             'Rejected',
+            'Cancelled',
         ];
 
         $this->assertSame($canonical, $response->inertiaProps('statuses'));

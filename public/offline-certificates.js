@@ -21,13 +21,14 @@
         $('message').className = text ? 'note ' + (error ? 'warning' : '') : '';
     };
     const money = (fee) => {
-        if (fee === null || fee === undefined) return 'Not specified';
-        if (Number(fee) === 0) return '₱0.00';
+        if (fee === null || fee === undefined) return 'To be assessed';
+        if (Number(fee) === 0) return 'Free of Charge';
 
         return (
             '₱' +
             Number(fee).toLocaleString('en-PH', {
                 minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
             })
         );
     };

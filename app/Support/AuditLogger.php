@@ -29,18 +29,28 @@ final class AuditLogger
     private const CONTEXT_ALLOWLIST = [
         'action',
         'amount',
+        'approved_total',
         'certificate_reference',
         'certificate_request_uuid',
+        'changed_fields',
         'collection_uuid',
         'department',
         'entity_reference',
         'entity_uuid',
         'new_role',
         'new_status',
+        'official_approval_date',
+        'official_reference',
         'or_number',
         'previous_role',
         'previous_status',
+        'purpose',
         'reason_code',
+        'recipient',
+        'record_count',
+        'report_type',
+        'resident_count',
+        'source_type',
         'verified_collection_id',
     ];
 
@@ -180,6 +190,21 @@ final class AuditLogger
                     0,
                     self::CONTEXT_VALUE_MAX_LENGTH
                 );
+
+                continue;
+            }
+
+            if ($key === 'changed_fields' && is_array($value)) {
+                $fields = collect($value)
+                    ->filter(fn ($item) => is_string($item) && $item !== '')
+                    ->map(fn ($item) => mb_substr(trim($item), 0, 40))
+                    ->unique()
+                    ->take(20)
+                    ->values()
+                    ->all();
+                if ($fields !== []) {
+                    $sanitized[$key] = implode(',', $fields);
+                }
             }
         }
 

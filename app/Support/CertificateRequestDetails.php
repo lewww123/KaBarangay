@@ -34,6 +34,9 @@ class CertificateRequestDetails
         'retail' => 'Retail',
         'hardware' => 'Hardware Store',
         'pool-resort' => 'Pool / Resort',
+        'no-derogatory' => 'Certificate of No Derogatory Record',
+        'no-derogatory-record' => 'Certificate of No Derogatory Record',
+        'certificate-of-no-derogatory-record' => 'Certificate of No Derogatory Record',
     ];
 
     /** @var array<string, string> */
@@ -58,6 +61,9 @@ class CertificateRequestDetails
         'retail' => 'Retail',
         'hardware store' => 'Hardware Store',
         'pool / resort' => 'Pool / Resort',
+        'certificate of no derogatory record' => 'Certificate of No Derogatory Record',
+        'no derogatory record' => 'Certificate of No Derogatory Record',
+        'no derogatory certificate' => 'Certificate of No Derogatory Record',
     ];
 
     /** @var array<string, string> */
@@ -146,6 +152,9 @@ class CertificateRequestDetails
             ],
             'Tricycle' => [
                 self::textField('franchise_no', 'Franchise No.', true),
+            ],
+            'Certificate of No Derogatory Record' => [
+                self::textField('request_purpose_details', 'Purpose Details'),
             ],
             default => [],
         };
@@ -311,16 +320,17 @@ class CertificateRequestDetails
      *
      * @param  array<string, string>  $details
      */
-    public static function encode(?string $type, array $details, ?string $notes, ?array $fields = null): ?string
+    public static function encode(?string $type, array $details, ?string $notes, ?array $fields = null, array $meta = []): ?string
     {
         $details = self::normalizeDetails($type, $details, $fields);
         $notes = is_string($notes) ? trim($notes) : null;
+        $meta = self::sanitizeMeta($type, $meta);
 
-        if ($type === null && $details === [] && ($notes === null || $notes === '')) {
+        if ($type === null && $details === [] && ($notes === null || $notes === '') && $meta === []) {
             return null;
         }
 
-        return self::payload($type, $details, $notes, $details, $notes);
+        return self::payload($type, $details, $notes, $details, $notes, $meta);
     }
 
     /**
@@ -343,12 +353,14 @@ class CertificateRequestDetails
             ? $current['original_fields']
             : $current['fields'];
 
+        $meta = self::sanitizeMeta($resolvedType, is_array($current['meta'] ?? null) ? $current['meta'] : []);
         return self::payload(
             $resolvedType,
             self::normalizeDetails($resolvedType, $details, $fields),
             $notes ?? $current['notes'],
             $originalFields,
             $current['original_notes'] ?? $current['notes'],
+            $meta,
         );
     }
 
@@ -375,6 +387,7 @@ class CertificateRequestDetails
             'notes' => null,
             'original_fields' => [],
             'original_notes' => null,
+            'meta' => [],
         ];
 
         if ($raw === null || trim($raw) === '') {
@@ -405,6 +418,7 @@ class CertificateRequestDetails
         $originalNotes = is_string($decoded['original_notes'] ?? null)
             ? $decoded['original_notes']
             : $notes;
+        $meta = is_array($decoded['meta'] ?? null) ? $decoded['meta'] : [];
 
         return [
             'type' => $type,
@@ -412,6 +426,7 @@ class CertificateRequestDetails
             'notes' => $notes === '' ? null : $notes,
             'original_fields' => $originalFields,
             'original_notes' => $originalNotes === '' ? null : $originalNotes,
+            'meta' => $meta,
         ];
     }
 
@@ -508,28 +523,92 @@ class CertificateRequestDetails
         ?string $notes,
         array $originalFields,
         ?string $originalNotes,
+        array $meta = [],
     ): ?string {
         if ($type === null
             && $fields === []
             && $originalFields === []
             && ($notes === null || $notes === '')
-            && ($originalNotes === null || $originalNotes === '')) {
+            && ($originalNotes === null || $originalNotes === '')
+            && $meta === []) {
             return null;
         }
 
-        return json_encode([
+        $payload = [
             'version' => self::VERSION,
             'type' => $type,
             'fields' => $fields,
             'notes' => $notes === '' ? null : $notes,
             'original_fields' => $originalFields,
             'original_notes' => $originalNotes === '' ? null : $originalNotes,
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: null;
+        ];
+        if ($meta !== []) $payload['meta'] = $meta;
+
+        return json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: null;
     }
 
     /**
      * @return array<string, string>
      */
+    public static function mergeMeta(?string $raw, ?string $type, array $meta): ?string
+    {
+        $decoded = self::decode($raw);
+        $resolvedType = $decoded['type'] ?? $type;
+        $merged = array_replace(is_array($decoded['meta'] ?? null) ? $decoded['meta'] : [], $meta);
+        $merged = self::sanitizeMeta($resolvedType, $merged);
+        return self::payload(
+            $resolvedType,
+            is_array($decoded['fields'] ?? null) ? $decoded['fields'] : [],
+            $decoded['notes'] ?? null,
+            is_array($decoded['original_fields'] ?? null) ? $decoded['original_fields'] : [],
+            $decoded['original_notes'] ?? null,
+            $merged,
+        );
+    }
+
+    public static function meta(?string $raw): array
+    {
+        $decoded = self::decode($raw);
+        $type = is_string($decoded['type'] ?? null) ? $decoded['type'] : null;
+        return self::sanitizeMeta($type, is_array($decoded['meta'] ?? null) ? $decoded['meta'] : []);
+    }
+
+    /** @return array<string,mixed> */
+    public static function publicMeta(?string $raw): array
+    {
+        $meta = self::meta($raw);
+        unset(
+            $meta['no_derogatory'],
+            $meta['lupon_record_check'],
+            $meta['physical_blotter_check'],
+            $meta['clerk_notes'],
+            $meta['clearance_status'],
+            $meta['checked_at'],
+            $meta['checked_by'],
+            $meta['adverse_revalidation_required']
+        );
+        return $meta;
+    }
+
+    private static function sanitizeMeta(?string $type, array $meta): array
+    {
+        $isNoDerogatory = is_string($type) && str_contains(mb_strtolower($type), 'no derogatory');
+        if (! $isNoDerogatory) return [];
+        $allowed = ['lupon_record_check','physical_blotter_check','clerk_notes','clearance_status','checked_at','checked_by','adverse_revalidation_required'];
+        $clean = [];
+        foreach ($allowed as $key) {
+            if (!array_key_exists($key,$meta)) continue;
+            $v = $meta[$key];
+            if (is_bool($v) || is_int($v) || is_float($v) || is_string($v) || is_null($v)) $clean[$key] = $v;
+        }
+        if (isset($clean['clearance_status'])) {
+            $s = (string) $clean['clearance_status'];
+            $clean['clearance_status'] = in_array($s, ['pending','cleared','not_cleared','on_hold'], true) ? $s : 'pending';
+        }
+        if (isset($clean['clerk_notes'])) $clean['clerk_notes'] = mb_substr(trim((string)$clean['clerk_notes']), 0, 2000);
+        return $clean;
+    }
+
     private static function scalarFields(mixed $value): array
     {
         if (! is_array($value)) {

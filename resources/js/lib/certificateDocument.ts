@@ -14,42 +14,128 @@ const DOCX_OPTIONS = {
     experimental: true,
 };
 
+async function imageElementToDataUrl(src: string): Promise<string | null> {
+    if (!src || src.startsWith('data:')) return src || null;
+    try {
+        const response = await fetch(src, { credentials: 'same-origin', cache: 'force-cache' });
+        if (!response.ok) return null;
+        const blob = await response.blob();
+        return await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+        });
+    } catch {
+        return null;
+    }
+}
+
+async function inlineCertificateImages(sheet: HTMLElement): Promise<() => void> {
+    const restores: Array<() => void> = [];
+
+    const imgs = Array.from(sheet.querySelectorAll<HTMLImageElement>('img'));
+    await Promise.all(imgs.map(async (img) => {
+        const src = img.currentSrc || img.src;
+        if (!src || src.startsWith('data:')) return;
+        const dataUrl = await imageElementToDataUrl(src);
+        if (!dataUrl) return;
+        const prevSrc = img.getAttribute('src');
+        const prevCross = img.getAttribute('crossorigin');
+        img.setAttribute('crossorigin', 'anonymous');
+        img.src = dataUrl;
+        restores.push(() => {
+            if (prevSrc === null) img.removeAttribute('src'); else img.setAttribute('src', prevSrc);
+            if (prevCross === null) img.removeAttribute('crossorigin'); else img.setAttribute('crossorigin', prevCross);
+        });
+    }));
+
+    const svgImages = Array.from(sheet.querySelectorAll<SVGImageElement>('svg image'));
+    await Promise.all(svgImages.map(async (image) => {
+        const href = image.href?.baseVal || image.getAttribute('xlink:href') || '';
+        if (!href || href.startsWith('data:')) return;
+        const dataUrl = await imageElementToDataUrl(href);
+        if (!dataUrl) return;
+        const prevHref = image.getAttribute('href');
+        const prevXlink = image.getAttribute('xlink:href');
+        image.setAttribute('href', dataUrl);
+        image.setAttribute('xlink:href', dataUrl);
+        restores.push(() => {
+            if (prevHref === null) image.removeAttribute('href'); else image.setAttribute('href', prevHref);
+            if (prevXlink === null) image.removeAttribute('xlink:href'); else image.setAttribute('xlink:href', prevXlink);
+        });
+    }));
+
+    return () => { for (const restore of restores.reverse()) restore(); };
+}
+
 /** Capture the reviewed page once; print and PDF use these same pixels. */
 export async function captureCertificateOutput(
     sheet: HTMLElement,
     title: string,
 ) {
     await document.fonts.ready;
-    await waitForCertificateAssets(sheet);
-    const [{ toPng }, { jsPDF }] = await Promise.all([
-        import('html-to-image'),
-        import('jspdf'),
-    ]);
-    const image = await toPng(sheet, {
-        pixelRatio: 3,
-        width: sheet.offsetWidth,
-        height: sheet.offsetHeight,
-        backgroundColor: '#ffffff',
-        style: {
-            position: 'relative',
-            left: '0',
-            top: '0',
-            margin: '0',
-            transform: 'none',
-            boxShadow: 'none',
-            width: `${sheet.offsetWidth}px`,
-            height: `${sheet.offsetHeight}px`,
-        },
-    });
-    const pdf = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4',
-        compress: true,
-    });
-    pdf.setProperties({ title });
-    pdf.addImage(image, 'PNG', 0, 0, 210, 297);
-    return { image, pdf: pdf.output('blob') };
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const restoreImages = await inlineCertificateImages(sheet);
+    try {
+        await waitForCertificateAssets(sheet).catch(() => undefined);
+        const [{ toPng }, { jsPDF }] = await Promise.all([
+            import('html-to-image'),
+            import('jspdf'),
+        ]);
+        const captureOptions = {
+            pixelRatio: 2,
+            width: sheet.offsetWidth,
+            height: sheet.offsetHeight,
+            backgroundColor: '#ffffff',
+            cacheBust: true,
+            style: {
+                position: 'relative',
+                left: '0',
+                top: '0',
+                margin: '0',
+                transform: 'none',
+                boxShadow: 'none',
+                width: `${sheet.offsetWidth}px`,
+                height: `${sheet.offsetHeight}px`,
+            },
+        };
+        const toJpegDataUrl = (canvas: HTMLCanvasElement, quality = 0.92) =>
+            canvas.toDataURL('image/jpeg', quality);
+        let image: string;
+        try {
+            const { toCanvas } = await import('html-to-image');
+            const canvas = await toCanvas(sheet, captureOptions);
+            image = toJpegDataUrl(canvas, 0.92);
+        } catch (firstError) {
+            console.error('Certificate capture retrying at lower pixel ratio', firstError);
+            const { toCanvas } = await import('html-to-image');
+            const canvas = await toCanvas(sheet, { ...captureOptions, pixelRatio: 1.5 });
+            image = toJpegDataUrl(canvas, 0.9);
+        }
+        const pdf = new jsPDF({
+            orientation: 'portrait',
+            unit: 'mm',
+            format: 'a4',
+            compress: true,
+        });
+        pdf.setProperties({ title });
+        pdf.addImage(image, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+        let blob = pdf.output('blob');
+        if (blob.size > 4 * 1024 * 1024) {
+            const { toCanvas } = await import('html-to-image');
+            const canvas = await toCanvas(sheet, { ...captureOptions, pixelRatio: 1.5 });
+            const smaller = toJpegDataUrl(canvas, 0.85);
+            const smallerPdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+            smallerPdf.setProperties({ title });
+            smallerPdf.addImage(smaller, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+            image = smaller;
+            blob = smallerPdf.output('blob');
+        }
+        return { image, pdf: blob };
+    } finally {
+        restoreImages();
+    }
 }
 
 export async function printCertificateImage(
@@ -162,8 +248,17 @@ export async function waitForCertificateAssets(
     await Promise.all(
         Array.from(sources).map(async (source) => {
             const image = new Image();
+            image.decoding = 'async';
             image.src = source;
-            await image.decode();
+            try {
+                await image.decode();
+            } catch {
+                if (image.complete && image.naturalWidth > 0) return;
+                await new Promise<void>((resolve, reject) => {
+                    image.onload = () => resolve();
+                    image.onerror = () => reject(new Error('A certificate image could not be loaded.'));
+                });
+            }
         }),
     );
 }

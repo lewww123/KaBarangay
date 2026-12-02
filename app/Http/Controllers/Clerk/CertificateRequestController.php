@@ -7,9 +7,11 @@ use App\Models\Barangay;
 use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
 use App\Models\Collection as CollectionModel;
 use App\Models\OrgChartPosition;
 use App\Models\Resident;
+use App\Observers\ResidentUpdateObserver;
 use App\Support\AuditLogger;
 use App\Support\CertificateOfficials;
 use App\Support\CertificatePaymentLedger;
@@ -18,6 +20,7 @@ use App\Support\CertificateRequestWorkflow;
 use App\Support\CertificateTemplates;
 use App\Support\FinancialDisclosureAudit;
 use App\Support\FinancialDisclosureScope;
+use App\Support\RecordVerificationService;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
@@ -48,7 +51,7 @@ class CertificateRequestController extends Controller
 
     private const DEFAULT_PER_PAGE = 10;
 
-    private const FEE_ASSESSABLE_STATUSES = ['Pending', 'Needs Action', 'Processing'];
+    private const FEE_ASSESSABLE_STATUSES = ['Pending', 'Processing'];
 
     public function index(Request $request)
     {
@@ -177,7 +180,7 @@ class CertificateRequestController extends Controller
                 ->orderByDesc('id')
                 ->paginate($perPage)
                 ->withQueryString()
-                ->through(function (CertificateRequest $certificateRequest) {
+                ->through(function (CertificateRequest $certificateRequest) use ($barangayId) {
                     return [
                         'id' => $certificateRequest->id,
                         'reference' => $certificateRequest->reference,
@@ -187,6 +190,9 @@ class CertificateRequestController extends Controller
                             'resident_number' => $certificateRequest->resident?->resident_number,
                         ],
                         'status' => $certificateRequest->status,
+                        'fee_assessment_state' => $certificateRequest->fee_assessment_state,
+                        'payment' => $this->paymentPayload($this->verifiedCollectionFor($certificateRequest, $barangayId)),
+                        ...$this->workflowFlags($certificateRequest),
                         'submitted_at' => $certificateRequest->submitted_at?->format('F j, Y') ?? '',
                     ];
                 })),
@@ -278,6 +284,54 @@ class CertificateRequestController extends Controller
 
         $collection = $this->verifiedCollectionFor($certificateRequest, $barangayId);
 
+        $statusHistory = $this->statusHistoryPayload($certificateRequest, true);
+
+        $recordVerification = null;
+        $noDerogatory = null;
+        $isNoDerogatory = CertificateRequestWorkflow::isNoDerogatory($type);
+        if (($resident?->id) && config('record_verification.enabled')) {
+            $service = app(RecordVerificationService::class);
+            $rows = $service->rows($request->user(), [])->where('resident_id', $resident->id)->values();
+            $hasAdverse = $rows->contains(fn ($r) => ($r['verification_status'] ?? '') === 'verified_derogatory_finding');
+            $hasPending = $rows->contains(fn ($r) => in_array($r['verification_status'] ?? '', ['for_review', 'under_verification'], true));
+            $recordVerification = [
+                'rows' => $rows->map(fn ($r) => [
+                    'record_source' => $r['record_source'] ?? null,
+                    'official_reference_number' => $r['official_reference_number'] ?? null,
+                    'resident_role' => $r['resident_role'] ?? null,
+                    'record_date' => $r['record_date'] ?? null,
+                    'case_disposition' => $r['case_disposition'] ?? null,
+                    'verification_status' => $r['verification_status'] ?? null,
+                ])->values(),
+                'status' => $rows->isEmpty() ? 'No linked records found' : ($hasAdverse ? 'Potential adverse finding - verify before issuance' : ($hasPending ? 'Review required before issuance' : 'No adverse finding in currently verified records')),
+                'enforcement_enabled' => (bool) config('record_verification.production_enforcement_enabled'),
+                'has_adverse' => $hasAdverse,
+                'has_pending' => $hasPending,
+            ];
+        }
+        if ($isNoDerogatory) {
+            $meta = CertificateRequestDetails::meta($certificateRequest->additional_details);
+            $meta['lupon_record_check'] = (bool) ($meta['lupon_record_check'] ?? false);
+            $meta['physical_blotter_check'] = (bool) ($meta['physical_blotter_check'] ?? false);
+            $meta['clerk_notes'] = is_string($meta['clerk_notes'] ?? null) ? $meta['clerk_notes'] : '';
+            $meta['clearance_status'] = is_string($meta['clearance_status'] ?? null) ? $meta['clearance_status'] : 'pending';
+            $autoAdverse = (bool) ($recordVerification['has_adverse'] ?? false);
+            $autoPending = (bool) ($recordVerification['has_pending'] ?? false);
+            $noDerogatory = [
+                'enabled' => (bool) config('record_verification.certificate_type_enabled'),
+                'auto_record_check' => $recordVerification['status'] ?? 'Record verification unavailable',
+                'lupon_record_check' => $meta['lupon_record_check'],
+                'physical_blotter_check' => $meta['physical_blotter_check'],
+                'clerk_notes' => $meta['clerk_notes'],
+                'clearance_status' => $meta['clearance_status'],
+                'checked_at' => $meta['checked_at'] ?? null,
+                'checked_by' => $meta['checked_by'] ?? null,
+                'has_adverse' => $autoAdverse,
+                'has_pending' => $autoPending,
+                'revalidation_required' => $autoAdverse || $autoPending || ! ($meta['lupon_record_check'] && $meta['physical_blotter_check']),
+            ];
+        }
+
         return response()->json([
             'id' => $certificateRequest->id,
             'reference' => $certificateRequest->reference,
@@ -293,10 +347,11 @@ class CertificateRequestController extends Controller
             ],
             'purpose' => $certificateRequest->purpose,
             'fee' => (string) $certificateRequest->fee,
-            'fee_assessment_allowed' => $this->feeAssessmentAllowed(
-                $certificateRequest,
-                $issuance,
-            ),
+            'fee_assessment_state' => $certificateRequest->fee_assessment_state,
+            'fee_assessed_at' => $certificateRequest->fee_assessed_at?->toIso8601String(),
+            'fee_exemption_basis' => $certificateRequest->fee_exemption_basis,
+            'payment' => $this->paymentPayload($collection),
+            ...$this->workflowFlags($certificateRequest, $issuance, $collection),
             'assessment_version' => $this->feeAssessmentVersion($certificateRequest),
             'updated_at' => self::timestampToken($certificateRequest),
             'business_name' => $certificateRequest->business_name,
@@ -332,6 +387,9 @@ class CertificateRequestController extends Controller
                 'status' => $collection->status,
                 'verified_at' => $collection->verified_at?->format('F j, Y g:i A'),
             ] : null,
+            'status_history' => $statusHistory,
+            'record_verification' => $recordVerification,
+            'no_derogatory' => $noDerogatory,
         ]);
     }
 
@@ -498,9 +556,6 @@ class CertificateRequestController extends Controller
         ]);
     }
 
-    /**
-     * Assess the payable certificate fee for a request still awaiting payment.
-     */
     public function assessFee(
         Request $request,
         CertificateRequest $certificateRequest,
@@ -517,9 +572,12 @@ class CertificateRequestController extends Controller
             'expected_fee' => ['required', 'string'],
             'updated_at' => ['required', 'string'],
             'assessment_version' => ['required', 'integer', 'min:0'],
+            'reason' => ['nullable', 'string', 'max:1000'],
+            'fee_exemption_basis' => ['nullable', 'string', 'max:1000'],
         ]);
 
         $lockedRequest = null;
+        $notificationAction = null;
 
         DB::transaction(function () use (
             $request,
@@ -527,6 +585,7 @@ class CertificateRequestController extends Controller
             $certificateRequest,
             $validated,
             &$lockedRequest,
+            &$notificationAction,
         ) {
             $locked = CertificateRequest::query()
                 ->whereKey($certificateRequest->id)
@@ -546,18 +605,74 @@ class CertificateRequestController extends Controller
                 ]);
             }
 
-            if (! hash_equals(self::timestampToken($locked), $validated['updated_at'])
-                || ! hash_equals((string) $locked->fee, $validated['expected_fee'])) {
+            $expectedFee = number_format((float) $validated['expected_fee'], 2, '.', '');
+            $currentFee = number_format((float) $locked->fee, 2, '.', '');
+            $currentToken = self::timestampToken($locked);
+            $providedToken = (string) $validated['updated_at'];
+            $tokenMatches = hash_equals($currentToken, $providedToken);
+            if (! $tokenMatches) {
+                try {
+                    $tokenMatches = $currentToken !== ''
+                        && \Illuminate\Support\Carbon::parse($currentToken)->eq(\Illuminate\Support\Carbon::parse($providedToken));
+                } catch (\Throwable) {
+                    $tokenMatches = false;
+                }
+            }
+            if (! $tokenMatches || $expectedFee !== $currentFee) {
                 throw ValidationException::withMessages([
                     'updated_at' => 'This request changed while the fee was being assessed. Reopen the request and try again.',
                 ]);
             }
 
+            $hadAssessment = $locked->fee_assessed_at !== null
+                || $locked->fee_assessment_state !== null;
+            $feeAction = $hadAssessment ? 'fee_changed' : 'fee_assessed';
+            $fee = (int) $validated['fee'];
+            $state = $fee > 0 ? 'paid' : 'free';
+
             $locked->update([
-                'fee' => $validated['fee'],
+                'fee' => $fee,
+                'fee_assessment_state' => $state,
+                'fee_assessed_at' => now(),
+                'fee_assessed_by' => (int) $request->user()->id,
+                'fee_exemption_basis' => $validated['fee_exemption_basis'] ?? null,
             ]);
 
             $lockedRequest = $locked->fresh();
+
+            CertificateRequestWorkflow::recordInitial($lockedRequest, [
+                'actor_id' => (int) $request->user()->id,
+                'actor_role' => $request->user()->role?->name,
+                'source' => 'staff',
+            ]);
+
+            $feeRemarks = ($feeAction === 'fee_changed' ? 'Fee reassessed: ' : 'Fee assessed: ')
+                .number_format((float) $lockedRequest->fee, 2, '.', '');
+            $lastHistory = CertificateRequestStatusHistory::query()
+                ->where('certificate_request_id', $lockedRequest->id)
+                ->latest('changed_at')
+                ->latest('id')
+                ->first();
+
+            if (! $lastHistory
+                || $lastHistory->action !== $feeAction
+                || $lastHistory->previous_status !== $lockedRequest->status
+                || $lastHistory->new_status !== $lockedRequest->status
+                || $lastHistory->remarks !== $feeRemarks) {
+                CertificateRequestStatusHistory::create([
+                    'certificate_request_id' => $lockedRequest->id,
+                    'barangay_id' => $barangayId,
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'previous_status' => $lockedRequest->status,
+                    'new_status' => $lockedRequest->status,
+                    'action' => $feeAction,
+                    'source' => 'staff',
+                    'remarks' => $feeRemarks,
+                    'resident_message' => CertificateRequestWorkflow::residentMessage($lockedRequest->status, $feeAction),
+                    'changed_at' => now(),
+                ]);
+            }
 
             AuditLogger::recordOrFail(
                 'certificate_request.fee_assessed',
@@ -566,20 +681,117 @@ class CertificateRequestController extends Controller
                 'certificate_request',
                 $lockedRequest->id,
                 [
-                    'action' => 'fee_assessed',
+                    'action' => $feeAction,
                     'amount' => number_format((float) $lockedRequest->fee, 2, '.', ''),
                     'certificate_reference' => $lockedRequest->reference,
                 ],
                 $request->ip(),
             );
+
+            $notificationAction = $fee > 0 ? 'fee_assessed' : 'fee_waived';
         });
+
+        ResidentUpdateObserver::notifyCertificateRequest($lockedRequest, $notificationAction);
 
         return response()->json([
             'message' => 'Certificate fee assessed.',
             'fee' => (string) $lockedRequest->fee,
-            'fee_assessment_allowed' => $this->feeAssessmentAllowed($lockedRequest),
+            'fee_assessment_state' => $lockedRequest->fee_assessment_state,
+            'fee_assessed_at' => $lockedRequest->fee_assessed_at?->toIso8601String(),
+            'fee_exemption_basis' => $lockedRequest->fee_exemption_basis,
+            ...$this->workflowFlags($lockedRequest),
             'assessment_version' => $this->feeAssessmentVersion($lockedRequest),
             'updated_at' => self::timestampToken($lockedRequest),
+        ]);
+    }
+
+    public function requestPayment(
+        Request $request,
+        CertificateRequest $certificateRequest,
+    ): JsonResponse {
+        $barangayId = $request->user()->barangay_id;
+
+        abort_unless(
+            $barangayId !== null && $certificateRequest->barangay_id === $barangayId,
+            404,
+        );
+
+        $statusChanged = false;
+        $lockedRequest = null;
+
+        DB::transaction(function () use (
+            $request,
+            $barangayId,
+            $certificateRequest,
+            &$statusChanged,
+            &$lockedRequest,
+        ) {
+            $locked = CertificateRequest::query()
+                ->whereKey($certificateRequest->id)
+                ->where('barangay_id', $barangayId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($locked->status === 'For Payment') {
+                $lockedRequest = $locked;
+
+                return;
+            }
+
+            $flags = $this->workflowFlags($locked);
+
+            if (! $flags['canRequestPayment']) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'This request cannot be sent for payment.',
+                ]);
+            }
+
+            $this->assertBarangayClearanceEnforcement($request, $locked, 'For Payment');
+
+            $statusChanged = CertificateRequestWorkflow::apply(
+                $locked,
+                'For Payment',
+                $locked->admin_note,
+                [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'sent_for_payment',
+                    'source' => 'staff',
+                    'resident_message' => CertificateRequestWorkflow::residentMessage('For Payment', 'sent_for_payment'),
+                    'idempotency_key' => 'sent_for_payment:'.$locked->id,
+                ],
+            );
+
+            $lockedRequest = $locked->fresh();
+        });
+
+        if ($statusChanged) {
+            AuditLogger::recordOrFail(
+                'certificate_request.sent_for_payment',
+                $barangayId,
+                (int) $request->user()->id,
+                'certificate_request',
+                $lockedRequest->id,
+                [
+                    'action' => 'sent_for_payment',
+                    'new_status' => 'For Payment',
+                ],
+                $request->ip(),
+            );
+
+            ResidentUpdateObserver::notifyCertificateRequest($lockedRequest, 'sent_for_payment');
+        }
+
+        return response()->json([
+            'message' => 'Certificate request sent for payment.',
+            'status' => $lockedRequest->status,
+            ...$this->workflowFlags($lockedRequest),
+            'allowed_statuses' => CertificateRequestWorkflow::genericStatuses(
+                $lockedRequest->status,
+                CertificateRequestDetails::typeForCertificate($lockedRequest->certificate),
+            ),
+            'updated_at' => self::timestampToken($lockedRequest),
+            'assessment_version' => $this->feeAssessmentVersion($lockedRequest),
         ]);
     }
 
@@ -597,22 +809,26 @@ class CertificateRequestController extends Controller
             404,
         );
 
+        $certType = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
         $validated = $request->validate([
-            'status' => ['required', 'string', Rule::in(CertificateRequestWorkflow::statuses())],
+            'status' => ['required', 'string', Rule::in(CertificateRequestWorkflow::statuses($certType))],
             'admin_note' => ['nullable', 'string', 'max:1000', 'required_if:status,Rejected'],
         ]);
 
         $targetStatus = $validated['status'];
         $previousStatus = null;
         $lockedRequest = null;
+        $changed = false;
 
         DB::transaction(function () use (
+            $request,
             $certificateRequest,
             $barangayId,
             $targetStatus,
             $validated,
             &$previousStatus,
             &$lockedRequest,
+            &$changed,
         ) {
             $locked = CertificateRequest::query()
                 ->whereKey($certificateRequest->id)
@@ -621,23 +837,29 @@ class CertificateRequestController extends Controller
                 ->firstOrFail();
 
             $currentStatus = $locked->status;
+            $certType = CertificateRequestDetails::typeForCertificate($locked->certificate);
+            if (CertificateRequestWorkflow::isNoDerogatory($certType)) {
+                $this->assertNoDerogatoryRevalidated($request, $locked, $targetStatus);
+            }
+            $this->assertBarangayClearanceEnforcement($request, $locked, $targetStatus);
 
             // CRITICAL SERVER-SIDE TRANSITION RESTRICTIONS:
-            // Protected statuses (For Payment, Ready for Claim, Released) can NEVER be set directly
+            // Protected statuses (For Payment, Ready for Claim, Released, Cancelled) can NEVER be set directly
             // via the generic status endpoint. They must follow their dedicated workflow actions:
-            // - 'For Payment': Automatically set upon linked certificate issuance (fee > 0).
-            // - 'Ready for Claim': Automatically set upon linked issuance (fee == 0) or via dedicated payment confirmation.
+            // - 'For Payment': Set by the clerk request-payment action.
+            // - 'Ready for Claim': Set only after successful final certificate generation/issuance.
             // - 'Released': Only set via dedicated physical handover confirmation.
+            // - 'Cancelled': Only set by the resident who owns the request.
             if ($targetStatus !== $currentStatus) {
                 if ($targetStatus === 'For Payment') {
                     throw ValidationException::withMessages([
-                        'status' => 'The For Payment status is set automatically upon certificate issuance.',
+                        'status' => 'The For Payment status is set by the clerk payment request action.',
                     ]);
                 }
 
                 if ($targetStatus === 'Ready for Claim') {
                     throw ValidationException::withMessages([
-                        'status' => 'The Ready for Claim status requires payment confirmation or certificate issuance.',
+                        'status' => 'The Ready for Claim status requires certificate issuance.',
                     ]);
                 }
 
@@ -646,31 +868,48 @@ class CertificateRequestController extends Controller
                         'status' => 'Dedicated physical handover confirmation is required to release a certificate.',
                     ]);
                 }
+
+                if ($targetStatus === 'Cancelled') {
+                    throw ValidationException::withMessages([
+                        'status' => 'A resident can cancel a pending request; clerks cannot set Cancelled directly.',
+                    ]);
+                }
+
+                if ($currentStatus === 'For Payment' && $targetStatus === 'Processing') {
+                    $hasConfirmedPayment = $certificateRequest->collection_id !== null
+                        || $certificateRequest->payment_confirmed_at !== null
+                        || $certificateRequest->amount_paid !== null;
+                    if ($hasConfirmedPayment) {
+                        throw ValidationException::withMessages([
+                            'status' => 'Payment confirmation is required before processing can resume.',
+                        ]);
+                    }
+                }
             }
 
             $previousStatus = $currentStatus;
 
-            CertificateRequestWorkflow::apply(
+            $statusChanged = CertificateRequestWorkflow::apply(
                 $locked,
                 $targetStatus,
                 $validated['admin_note'] ?? null,
+                [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'status_changed',
+                    'source' => 'staff',
+                    'remarks' => $validated['admin_note'] ?? null,
+                ],
             );
 
-            $lockedRequest = $locked;
+            if ($statusChanged) {
+                $changed = true;
+            }
+
+            $lockedRequest = $locked->fresh();
         });
 
-        /*
-        |--------------------------------------------------------------------------
-        | Audit: certificate request status changed
-        |--------------------------------------------------------------------------
-        |
-        | Re-applying the current status only edits the note and records
-        | nothing. The free-text note is never recorded; only the bounded status
-        | transition is written.
-        |
-        */
-
-        if ($lockedRequest->wasChanged('status')) {
+        if ($changed) {
             AuditLogger::record(
                 'certificate_request.status_changed',
                 $lockedRequest->barangay_id,
@@ -685,15 +924,17 @@ class CertificateRequestController extends Controller
             );
         }
 
+        $certType = CertificateRequestDetails::typeForCertificate($lockedRequest->certificate);
+
         return response()->json([
             'message' => 'Certificate request status updated.',
             'status' => $lockedRequest->status,
+            'payment' => $this->paymentPayload($this->verifiedCollectionFor($lockedRequest, $barangayId)),
+            ...$this->workflowFlags($lockedRequest),
             'updated_at' => self::timestampToken($lockedRequest),
             'assessment_version' => $this->feeAssessmentVersion($lockedRequest),
             'fee_assessment_allowed' => $this->feeAssessmentAllowed($lockedRequest),
-            'allowed_statuses' => CertificateRequestWorkflow::genericStatuses(
-                $lockedRequest->status,
-            ),
+            'allowed_statuses' => CertificateRequestWorkflow::genericStatuses($lockedRequest->status, $certType),
             'admin_note' => $lockedRequest->admin_note,
         ]);
     }
@@ -705,6 +946,128 @@ class CertificateRequestController extends Controller
      * Payment details are validated against the assessed fee, and the verified
      * collection is created in the same transaction as the status transition.
      */
+    public function updateNoDerogatoryReview(Request $request, CertificateRequest $certificateRequest): JsonResponse
+    {
+        $barangayId = $request->user()->barangay_id;
+        abort_unless($barangayId !== null && $certificateRequest->barangay_id === $barangayId, 404);
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+        abort_unless(CertificateRequestWorkflow::isNoDerogatory($type), 404);
+
+        $validated = $request->validate([
+            'lupon_record_check' => ['required', 'boolean'],
+            'physical_blotter_check' => ['required', 'boolean'],
+            'clerk_notes' => ['nullable', 'string', 'max:2000'],
+            'clearance_status' => ['required', 'string', Rule::in(['pending', 'cleared', 'not_cleared', 'on_hold'])],
+        ]);
+
+        $meta = [
+            'lupon_record_check' => (bool) $validated['lupon_record_check'],
+            'physical_blotter_check' => (bool) $validated['physical_blotter_check'],
+            'clerk_notes' => (string) ($validated['clerk_notes'] ?? ''),
+            'clearance_status' => (string) $validated['clearance_status'],
+            'checked_at' => now()->toIso8601String(),
+            'checked_by' => $request->user()->id,
+        ];
+        $certificateRequest->update([
+            'additional_details' => CertificateRequestDetails::mergeMeta($certificateRequest->additional_details, $type, $meta),
+        ]);
+
+        AuditLogger::record(
+            'certificate_request.no_derogatory_review_updated',
+            $barangayId,
+            $request->user()->id,
+            'certificate_request',
+            $certificateRequest->id,
+            ['action' => 'no_derogatory_review_updated', 'clearance_status' => $meta['clearance_status']],
+            $request->ip(),
+        );
+
+        return response()->json(['message' => 'No derogatory review checklist updated.', 'no_derogatory' => array_merge($meta, ['auto_record_check' => 'updated'])]);
+    }
+
+    private function isNoDerogatoryCertificateRequest(CertificateRequest $certificateRequest): bool
+    {
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+
+        return CertificateRequestWorkflow::isNoDerogatory($type);
+    }
+
+    private function assertNoDerogatoryRevalidated(Request $request, CertificateRequest $certificateRequest, string $targetStatus): void
+    {
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+        if (! CertificateRequestWorkflow::isNoDerogatory($type)) {
+            return;
+        }
+        if (! config('record_verification.enabled')) {
+            throw ValidationException::withMessages(['status' => 'Record verification is disabled. No derogatory requests cannot advance.']);
+        }
+        $meta = CertificateRequestDetails::meta($certificateRequest->additional_details);
+        $lupon = (bool) ($meta['lupon_record_check'] ?? false);
+        $blotter = (bool) ($meta['physical_blotter_check'] ?? false);
+        $clearance = (string) ($meta['clearance_status'] ?? 'pending');
+        $residentId = (int) ($certificateRequest->resident_id ?? 0);
+        $rv = app(RecordVerificationService::class);
+        $stale = $residentId > 0 ? $rv->hasStaleSourcesForResident((int) $certificateRequest->barangay_id, $residentId) : false;
+        $rows = $residentId > 0 ? $rv->rows($request->user(), [])->where('resident_id', $residentId) : collect();
+        $hasAdverse = $rows->contains(fn ($r) => ($r['verification_status'] ?? '') === 'verified_derogatory_finding');
+        $hasPending = $rows->contains(fn ($r) => in_array($r['verification_status'] ?? '', ['for_review', 'under_verification'], true));
+        if ($stale) {
+            throw ValidationException::withMessages(['status' => 'Record verification sync is stale or incomplete. Reconcile Lupon/record synchronization before advancing this no derogatory request.']);
+        }
+
+        if (in_array($targetStatus, ['Processing', 'Ready for Claim', 'Released'], true) && (! $lupon || ! $blotter)) {
+            throw ValidationException::withMessages(['status' => 'Lupon record check and manual physical blotter check are required before advancing this no derogatory request.']);
+        }
+        if (in_array($targetStatus, ['Ready for Claim', 'Released'], true) && $clearance !== 'cleared') {
+            throw ValidationException::withMessages(['status' => 'Confidential clearance status must be Cleared before advancing this request.']);
+        }
+        if (in_array($targetStatus, ['Ready for Claim', 'Released'], true) && ($hasAdverse || $hasPending)) {
+            throw ValidationException::withMessages(['status' => 'Automatic record revalidation found pending or adverse findings. Resolve verification before advancing.']);
+        }
+        if ($targetStatus === 'Released' && (($recordVerification = $meta) || true)) {
+            // re-check at release time regardless
+            if ($hasAdverse || $hasPending || ! $lupon || ! $blotter || $clearance !== 'cleared') {
+                throw ValidationException::withMessages(['status' => 'Release blocked: no derogatory request must be revalidated and cleared at release time.']);
+            }
+        }
+    }
+
+    /**
+     * Enforce certified derogatory findings for Barangay Clearance only when production enforcement is enabled.
+     * Pending or unverified records never block issuance, and other certificate types are unaffected.
+     */
+    private function assertBarangayClearanceEnforcement(Request $request, CertificateRequest $certificateRequest, string $targetStatus): void
+    {
+        if (! config('record_verification.enabled') || ! config('record_verification.production_enforcement_enabled')) {
+            return;
+        }
+
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+        if ($type !== 'Barangay Clearance') {
+            return;
+        }
+
+        if (! in_array($targetStatus, ['Ready for Claim', 'Released'], true)) {
+            return;
+        }
+
+        $residentId = (int) ($certificateRequest->resident_id ?? 0);
+        if ($residentId <= 0) {
+            return;
+        }
+
+        $hasVerifiedDerogatory = app(RecordVerificationService::class)
+            ->reportQuery($request->user(), ['resident_id' => $residentId, 'report_type' => 'verified_derogatory'])
+            ->where('verification_status', 'verified_derogatory_finding')
+            ->exists();
+
+        if ($hasVerifiedDerogatory) {
+            throw ValidationException::withMessages([
+                'status' => 'Barangay Clearance issuance/release is held because the resident has a currently applicable verified derogatory finding.',
+            ]);
+        }
+    }
+
     public function confirmPayment(
         Request $request,
         CertificateRequest $certificateRequest,
@@ -725,28 +1088,116 @@ class CertificateRequestController extends Controller
             'waive_reason' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        if ($certificateRequest->status !== 'For Payment') {
+        $existingCollection = $this->verifiedCollectionFor($certificateRequest, $barangayId);
+        $alreadyConfirmed = $existingCollection !== null
+            && in_array($certificateRequest->status, ['Processing', 'Ready for Claim', 'Released'], true)
+            && $certificateRequest->payment_confirmed_at !== null;
+        if ($alreadyConfirmed) {
             return response()->json([
-                'message' => 'Only requests in For Payment status can have payment confirmed.',
-                'errors' => ['status' => ['Only requests in For Payment status can have payment confirmed.']],
+                'message' => 'Payment is already confirmed for this certificate request.',
+                'errors' => ['status' => ['Payment is already confirmed for this certificate request.']],
             ], 422);
         }
 
-        $hasIssuance = CertificateIssuance::where('barangay_id', $barangayId)
-            ->where('certificate_request_id', $certificateRequest->id)
-            ->exists();
+        // Idempotent recovery: a verified collection exists but the request is still
+        // in For Payment (e.g. a previous attempt persisted collection before status
+        // advanced). Move the request forward without creating a duplicate collection.
+        if ($existingCollection !== null
+            && $certificateRequest->status === 'For Payment'
+            && ! CertificateIssuance::query()
+                ->where('barangay_id', $barangayId)
+                ->where('certificate_request_id', $certificateRequest->id)
+                ->exists()) {
+            $synced = DB::transaction(function () use ($request, $barangayId, $certificateRequest, $existingCollection, $validated) {
+                $locked = CertificateRequest::query()
+                    ->whereKey($certificateRequest->id)
+                    ->where('barangay_id', $barangayId)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-        if (! $hasIssuance) {
+                $collection = $this->verifiedCollectionFor($locked, $barangayId, true);
+                if ($collection === null || $locked->status !== 'For Payment') {
+                    return [$locked->fresh(), $collection];
+                }
+
+                $note = $validated['admin_note'] ?? 'Payment confirmed by clerk. Certificate is being processed.';
+                CertificateRequestWorkflow::apply($locked, 'Processing', $note, [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'payment_confirmed',
+                    'source' => 'staff',
+                    'resident_message' => CertificateRequestWorkflow::residentMessage('Processing', 'payment_confirmed'),
+                    'remarks' => $note,
+                    'idempotency_key' => 'payment_confirmed:'.$locked->id,
+                ]);
+
+                $locked->update([
+                    'payment_confirmed_at' => $locked->payment_confirmed_at ?? now(),
+                    'payment_confirmed_by' => $locked->payment_confirmed_by ?? (int) $request->user()->id,
+                    'collection_id' => $locked->collection_id ?? $collection->id,
+                    'or_number' => $locked->or_number ?? $collection->or_number,
+                    'amount_paid' => $locked->amount_paid ?? $collection->amount,
+                    'is_waived' => (bool) $collection->is_waived,
+                ]);
+
+                return [$locked->fresh(), $collection->fresh()->loadMissing('verifiedBy:id,name')];
+            });
+
+            [$lockedRequest, $collection] = $synced;
+            if ($collection !== null && $lockedRequest->status !== 'For Payment') {
+                $type = CertificateRequestDetails::typeForCertificate($lockedRequest->certificate);
+
+                return response()->json([
+                    'message' => 'Payment is already confirmed. Certificate is being processed.',
+                    'status' => $lockedRequest->status,
+                    'payment' => $this->paymentPayload($collection),
+                    ...$this->workflowFlags($lockedRequest, null, $collection),
+                    'payment_confirmed_at' => $lockedRequest->payment_confirmed_at?->toIso8601String(),
+                    'updated_at' => self::timestampToken($lockedRequest),
+                    'assessment_version' => $this->feeAssessmentVersion($lockedRequest),
+                    'allowed_statuses' => CertificateRequestWorkflow::genericStatuses(
+                        $lockedRequest->status,
+                        $type,
+                    ),
+                    'admin_note' => $lockedRequest->admin_note,
+                    'collection' => [
+                        'id' => $collection->id,
+                        'or_number' => $collection->or_number,
+                        'amount' => (string) $collection->amount,
+                        'is_waived' => (bool) $collection->is_waived,
+                        'status' => $collection->status,
+                    ],
+                ]);
+            }
+        }
+
+        if (! $this->workflowFlags($certificateRequest)['canConfirmPayment']) {
+            if ($this->hasActiveCollection($certificateRequest)) {
+                return response()->json([
+                    'message' => 'A collection record already exists for this request. Refresh the request and verify the collection before retrying.',
+                    'errors' => ['status' => ['A collection record already exists for this request. Refresh the request and verify the collection before retrying.']],
+                ], 422);
+            }
+
             return response()->json([
-                'message' => 'Payment cannot be confirmed before certificate issuance.',
-                'errors' => ['status' => ['Payment cannot be confirmed before certificate issuance.']],
+                'message' => 'Only paid requests awaiting payment can have payment confirmed.',
+                'errors' => ['status' => ['Only paid requests awaiting payment can have payment confirmed.']],
             ], 422);
         }
 
-        $note = $validated['admin_note'] ?? 'Payment confirmed by clerk. Certificate is ready for claim.';
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+        // Payment is confirmed, but Ready for Claim must only be reached after successful final certificate generation.
+        $nextStatus = 'Processing';
+
+        if (CertificateRequestWorkflow::isNoDerogatory($type)) {
+            $this->assertNoDerogatoryRevalidated($request, $certificateRequest, $nextStatus);
+        }
+
+        $note = $validated['admin_note'] ?? 'Payment confirmed by clerk. Certificate is being processed.';
         $isWaived = (bool) $validated['is_waived'];
         $lockedRequest = null;
         $collection = null;
+        $statusChanged = false;
 
         try {
             DB::transaction(function () use (
@@ -756,8 +1207,10 @@ class CertificateRequestController extends Controller
                 $validated,
                 $note,
                 $isWaived,
+                $nextStatus,
                 &$lockedRequest,
                 &$collection,
+                &$statusChanged,
             ) {
                 $locked = CertificateRequest::query()
                     ->whereKey($certificateRequest->id)
@@ -765,29 +1218,16 @@ class CertificateRequestController extends Controller
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                if ($locked->status !== 'For Payment') {
+                if (! $this->workflowFlags($locked)['canConfirmPayment']) {
                     throw ValidationException::withMessages([
-                        'status' => 'Only requests in For Payment status can have payment confirmed.',
-                    ]);
-                }
-
-                $issuance = CertificateIssuance::where('barangay_id', $barangayId)
-                    ->where('certificate_request_id', $locked->id)
-                    ->first(['fee']);
-
-                if (! $issuance) {
-                    throw ValidationException::withMessages([
-                        'status' => 'Payment cannot be confirmed before certificate issuance.',
-                    ]);
-                }
-
-                if (round((float) $issuance->fee, 2) !== round((float) $locked->fee, 2)) {
-                    throw ValidationException::withMessages([
-                        'status' => 'The issuance fee snapshot does not match the assessed certificate fee.',
+                        'status' => 'Only paid requests awaiting payment can have payment confirmed.',
                     ]);
                 }
 
                 $previousStatus = $locked->status;
+                if (in_array($nextStatus, ['Released'], true)) {
+                    $this->assertBarangayClearanceEnforcement($request, $locked, $nextStatus);
+                }
 
                 $collection = CertificatePaymentLedger::finalizeForCertificateRequest(
                     $locked,
@@ -800,7 +1240,22 @@ class CertificateRequestController extends Controller
                     (int) $request->user()->id,
                 );
 
-                CertificateRequestWorkflow::apply($locked, 'Ready for Claim', $note);
+                $statusChanged = CertificateRequestWorkflow::apply($locked, $nextStatus, $note, [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'payment_confirmed',
+                    'source' => 'staff',
+                    'resident_message' => CertificateRequestWorkflow::residentMessage($nextStatus, 'payment_confirmed'),
+                    'remarks' => $note,
+                    'idempotency_key' => 'payment_confirmed:'.$locked->id,
+                ]);
+
+                $locked->update([
+                    'payment_confirmed_at' => now(),
+                    'payment_confirmed_by' => (int) $request->user()->id,
+                ]);
+
+                $collection->refresh()->loadMissing('verifiedBy:id,name');
 
                 $auditContext = [
                     'amount' => number_format((float) $collection->amount, 2, '.', ''),
@@ -848,12 +1303,12 @@ class CertificateRequestController extends Controller
                     array_merge([
                         'action' => 'payment_confirmed',
                         'previous_status' => $previousStatus,
-                        'new_status' => 'Ready for Claim',
+                        'new_status' => $nextStatus,
                     ], $auditContext),
                     $request->ip(),
                 );
 
-                $lockedRequest = $locked;
+                $lockedRequest = $locked->fresh();
             });
         } catch (QueryException $exception) {
             if (! CertificatePaymentLedger::isDuplicateOrException($exception)) {
@@ -865,19 +1320,23 @@ class CertificateRequestController extends Controller
             ]);
         }
 
-        $certificateRequest = $lockedRequest;
+        if ($statusChanged) {
+            ResidentUpdateObserver::notifyCertificateRequest($lockedRequest, 'payment_confirmed');
+        }
 
         return response()->json([
-            'message' => 'Payment confirmed. Collection recorded and certificate is ready for claim.',
-            'status' => $certificateRequest->status,
-            'updated_at' => self::timestampToken($certificateRequest),
-            'assessment_version' => $this->feeAssessmentVersion($certificateRequest),
-            'fee_assessment_allowed' => $this->feeAssessmentAllowed($certificateRequest),
+            'message' => 'Payment confirmed. Certificate is being processed.',
+            'status' => $lockedRequest->status,
+            'payment' => $this->paymentPayload($collection),
+            ...$this->workflowFlags($lockedRequest, null, $collection),
+            'payment_confirmed_at' => $lockedRequest->payment_confirmed_at?->toIso8601String(),
+            'updated_at' => self::timestampToken($lockedRequest),
+            'assessment_version' => $this->feeAssessmentVersion($lockedRequest),
             'allowed_statuses' => CertificateRequestWorkflow::genericStatuses(
-                $certificateRequest->status,
+                $lockedRequest->status,
+                $type,
             ),
-            'admin_note' => $certificateRequest->admin_note,
-            'ready_for_claim_at' => $certificateRequest->ready_for_claim_at?->format('F j, Y g:i A'),
+            'admin_note' => $lockedRequest->admin_note,
             'collection' => [
                 'id' => $collection->id,
                 'or_number' => $collection->or_number,
@@ -917,6 +1376,12 @@ class CertificateRequestController extends Controller
             ], 422);
         }
 
+        $type = CertificateRequestDetails::typeForCertificate($certificateRequest->certificate);
+        if (CertificateRequestWorkflow::isNoDerogatory($type)) {
+            $this->assertNoDerogatoryRevalidated($request, $certificateRequest, 'Released');
+        }
+        $this->assertBarangayClearanceEnforcement($request, $certificateRequest, 'Released');
+
         $hasIssuance = CertificateIssuance::where('barangay_id', $barangayId)
             ->where('certificate_request_id', $certificateRequest->id)
             ->exists();
@@ -940,7 +1405,7 @@ class CertificateRequestController extends Controller
 
         $lockedRequest = null;
 
-        DB::transaction(function () use ($certificateRequest, $note, $barangayId, &$lockedRequest) {
+        DB::transaction(function () use ($request, $certificateRequest, $barangayId, &$lockedRequest) {
             $locked = CertificateRequest::query()
                 ->whereKey($certificateRequest->id)
                 ->where('barangay_id', $barangayId)
@@ -958,11 +1423,23 @@ class CertificateRequestController extends Controller
                     'status' => 'An OR number or a waiver reason is required before release.',
                 ]);
             }
+            $certType = CertificateRequestDetails::typeForCertificate($locked->certificate);
+            if (CertificateRequestWorkflow::isNoDerogatory($certType)) {
+                $this->assertNoDerogatoryRevalidated($request, $locked, 'Released');
+            }
+            $this->assertBarangayClearanceEnforcement($request, $locked, 'Released');
 
             CertificateRequestWorkflow::apply(
                 $locked,
                 'Released',
-                $note,
+                $validated['admin_note'] ?? $locked->admin_note,
+                [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'released',
+                    'source' => 'staff',
+                    'remarks' => $validated['admin_note'] ?? $locked->admin_note,
+                ],
             );
 
             $lockedRequest = $locked;
@@ -1385,6 +1862,93 @@ class CertificateRequestController extends Controller
             ->count();
     }
 
+    public function store(Request $request): JsonResponse
+    {
+        $barangayId = $request->user()->barangay_id;
+        abort_unless($barangayId !== null, 404);
+
+        $validated = $request->validate([
+            'resident_id' => ['required', 'integer', Rule::exists('residents', 'id')->where(fn ($q) => $q->where('barangay_id', $barangayId))],
+            'certificate_id' => ['required', 'integer', Rule::exists('certificates', 'id')->where(fn ($q) => $q->where('barangay_id', $barangayId)->where('is_active', true))],
+            'purpose' => ['nullable', 'string', 'max:255'],
+            'fee' => ['required', 'numeric', 'min:0'],
+            'payment_intent' => ['required', Rule::in(['paid', 'free'])],
+            'waive_reason' => ['nullable', 'string', 'max:255'],
+            'additional_details' => ['nullable', 'string'],
+            'client_request_id' => ['nullable', 'uuid'],
+        ]);
+
+        $clientRequestId = $validated['client_request_id'] ?? null;
+        if ($clientRequestId) {
+            $existing = CertificateRequest::query()
+                ->where('barangay_id', $barangayId)
+                ->where('resident_id', $validated['resident_id'])
+                ->where('client_request_id', $clientRequestId)
+                ->first();
+            if ($existing) {
+                return response()->json([
+                    'id' => $existing->id,
+                    'status' => $existing->status,
+                    'reference' => $existing->reference,
+                    'fee_assessment_state' => $existing->fee_assessment_state,
+                ], 200);
+            }
+        }
+
+        $certificate = Certificate::query()->where('barangay_id', $barangayId)->where('is_active', true)->findOrFail($validated['certificate_id']);
+        $type = CertificateRequestDetails::typeForCertificate($certificate);
+        $purpose = $validated['purpose'] ?? CertificateRequestDetails::fixedPurpose($type) ?? 'Walk-in request';
+        $fee = round((float) $validated['fee'], 2);
+        $isFree = $validated['payment_intent'] === 'free' || $fee <= 0;
+        $reference = 'CERT-' . now()->format('Ymd') . '-' . strtoupper(\Illuminate\Support\Str::random(6));
+
+        $created = DB::transaction(function () use ($barangayId, $request, $validated, $certificate, $type, $purpose, $fee, $isFree, $reference, $clientRequestId) {
+            $cr = CertificateRequest::create([
+                'barangay_id' => $barangayId,
+                'resident_id' => $validated['resident_id'],
+                'certificate_id' => $certificate->id,
+                'reference' => $reference,
+                'client_request_id' => $clientRequestId,
+                'purpose' => $purpose,
+                'fee' => $isFree ? 0 : $fee,
+                'status' => 'Pending',
+                'additional_details' => $validated['additional_details'] ?? null,
+                'submitted_at' => now(),
+            ]);
+            CertificateRequestWorkflow::recordInitial($cr);
+            CertificateRequestWorkflow::apply($cr, 'Processing', 'Prepared by clerk.', [
+                'actor_id' => (int) $request->user()->id,
+                'actor_role' => $request->user()->role?->name,
+                'action' => 'status_changed',
+                'source' => 'staff',
+            ]);
+            $cr->refresh();
+            $cr->update([
+                'fee_assessment_state' => $isFree ? 'free' : 'paid',
+                'fee_assessed_at' => now(),
+                'fee_assessed_by' => (int) $request->user()->id,
+                'fee_exemption_basis' => $isFree ? ($validated['waive_reason'] ?? 'Free/Waived') : null,
+                'is_waived' => $isFree,
+            ]);
+            if (! $isFree) {
+                CertificateRequestWorkflow::apply($cr, 'For Payment', 'Saved for payment.', [
+                    'actor_id' => (int) $request->user()->id,
+                    'actor_role' => $request->user()->role?->name,
+                    'action' => 'sent_for_payment',
+                    'source' => 'staff',
+                ]);
+            }
+            return $cr->fresh();
+        });
+
+        return response()->json([
+            'id' => $created->id,
+            'status' => $created->status,
+            'reference' => $created->reference,
+            'fee_assessment_state' => $created->fee_assessment_state,
+        ], 201);
+    }
+
     private function certificateFees(int $barangayId): array
     {
         return Certificate::query()
@@ -1400,6 +1964,66 @@ class CertificateRequestController extends Controller
             ->all();
     }
 
+    private function workflowFlags(
+        CertificateRequest $certificateRequest,
+        ?CertificateIssuance $issuance = null,
+        ?CollectionModel $collection = null,
+    ): array {
+        $barangayId = $certificateRequest->barangay_id;
+        $canAssessFee = $this->feeAssessmentAllowed($certificateRequest, $issuance);
+
+        if ($barangayId === null) {
+            $issuance = null;
+            $collection = null;
+        } else {
+            $issuance ??= CertificateIssuance::query()
+                ->where('barangay_id', $barangayId)
+                ->where('certificate_request_id', $certificateRequest->id)
+                ->first(['id']);
+            $collection ??= $this->verifiedCollectionFor($certificateRequest, $barangayId);
+        }
+
+        $state = CertificateRequestWorkflow::effectiveFeeAssessmentState($certificateRequest);
+        $hasPayment = $certificateRequest->collection_id !== null
+            || $certificateRequest->amount_paid !== null
+            || $certificateRequest->payment_confirmed_at !== null
+            || $collection !== null;
+        $isNoDerogatory = $this->isNoDerogatoryCertificateRequest($certificateRequest);
+        $freeIssueStatuses = ['Pending', 'Processing', 'Ready for Claim'];
+        $paidIssueStatuses = ['Processing', 'Ready for Claim'];
+
+        return [
+            'feeAssessmentState' => $state,
+            'feeAssessedAt' => $certificateRequest->fee_assessed_at?->toIso8601String(),
+            'feeExemptionBasis' => $certificateRequest->fee_exemption_basis,
+            'fee_assessment_allowed' => $canAssessFee,
+            'canAssessFee' => $canAssessFee,
+            'canRequestPayment' => $state === 'paid'
+                && in_array($certificateRequest->status, self::FEE_ASSESSABLE_STATUSES, true)
+                && ! $hasPayment
+                && $issuance === null,
+            'canConfirmPayment' => $state === 'paid'
+                && $certificateRequest->status === 'For Payment'
+                && $issuance === null
+                && ! $hasPayment,
+            'canIssue' => $issuance === null && (
+                ($state === 'free' && in_array($certificateRequest->status, $freeIssueStatuses, true))
+                || ($state === 'paid' && $collection !== null && in_array($certificateRequest->status, $paidIssueStatuses, true))
+            ),
+        ];
+    }
+
+    private function paymentPayload(?CollectionModel $collection): array
+    {
+        return [
+            'orNumber' => $collection?->or_number,
+            'amount' => $collection !== null ? (string) $collection->amount : null,
+            'date' => $collection?->collection_date?->format('Y-m-d'),
+            'verifiedBy' => $collection?->verifiedBy?->name,
+            'waived' => (bool) $collection?->is_waived,
+        ];
+    }
+
     private function feeAssessmentAllowed(
         CertificateRequest $certificateRequest,
         ?CertificateIssuance $issuance = null,
@@ -1408,7 +2032,10 @@ class CertificateRequestController extends Controller
             return false;
         }
 
-        if ($certificateRequest->collection_id !== null || $certificateRequest->amount_paid !== null) {
+        if ($certificateRequest->collection_id !== null
+            || $certificateRequest->amount_paid !== null
+            || $certificateRequest->payment_confirmed_at !== null
+            || $this->hasActiveCollection($certificateRequest)) {
             return false;
         }
 
@@ -1420,12 +2047,27 @@ class CertificateRequestController extends Controller
         return $issuance === null;
     }
 
+    private function hasActiveCollection(CertificateRequest $certificateRequest): bool
+    {
+        return CollectionModel::query()
+            ->where(function ($collections) use ($certificateRequest) {
+                $collections->where('certificate_request_id', $certificateRequest->id);
+
+                if ($certificateRequest->collection_id !== null) {
+                    $collections->orWhere('id', $certificateRequest->collection_id);
+                }
+            })
+            ->where('status', '!=', 'Voided')
+            ->exists();
+    }
+
     private function verifiedCollectionFor(
         CertificateRequest $certificateRequest,
         int $barangayId,
         bool $lock = false,
     ): ?CollectionModel {
         $query = FinancialDisclosureScope::collections($barangayId)
+            ->with('verifiedBy:id,name')
             ->where('collections.status', 'Verified')
             ->whereNull('collections.void_reason')
             ->where(function ($collections) use ($certificateRequest) {
@@ -1478,5 +2120,60 @@ class CertificateRequestController extends Controller
         }
 
         return Carbon::instance($parsed)->startOfDay();
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function statusHistoryPayload(CertificateRequest $certificateRequest, bool $includeInternal): array
+    {
+        $rows = CertificateRequestStatusHistory::query()
+            ->with('actor:id,name')
+            ->where('certificate_request_id', $certificateRequest->id)
+            ->where('barangay_id', $certificateRequest->barangay_id)
+            ->orderBy('changed_at')
+            ->orderBy('id')
+            ->get();
+
+        if ($rows->isEmpty()) {
+            $rows = collect([[
+                'previous_status' => null,
+                'new_status' => $certificateRequest->status,
+                'action' => 'created',
+                'source' => 'system',
+                'remarks' => null,
+                'resident_message' => CertificateRequestWorkflow::residentMessage($certificateRequest->status, 'created'),
+                'changed_at' => $certificateRequest->submitted_at ?? $certificateRequest->created_at ?? now(),
+                'actor' => null,
+                'actor_role' => null,
+            ]]);
+        }
+
+        return $rows->map(function ($row) use ($includeInternal) {
+            $isModel = $row instanceof CertificateRequestStatusHistory;
+            $actor = $isModel ? $row->actor : null;
+            $changedAt = $isModel ? $row->changed_at : $row['changed_at'];
+            $payload = [
+                'previous_status' => $isModel ? $row->previous_status : $row['previous_status'],
+                'new_status' => $isModel ? $row->new_status : $row['new_status'],
+                'action' => $isModel ? $row->action : $row['action'],
+                'changed_at' => $changedAt?->format('F j, Y g:i A'),
+                'changed_at_iso' => $changedAt?->toIso8601String(),
+            ];
+
+            if ($includeInternal) {
+                $payload['actor_name'] = $actor?->name;
+                $payload['actor_role'] = $isModel ? $row->actor_role : $row['actor_role'];
+                $payload['source'] = $isModel ? $row->source : $row['source'];
+                $remarks = $isModel ? $row->remarks : $row['remarks'];
+                $action = $isModel ? $row->action : ($row['action'] ?? null);
+                $payload['remarks'] = $action === 'no_derogatory_review_updated' ? null : $remarks;
+                $payload['resident_message'] = $isModel ? $row->resident_message : $row['resident_message'];
+            } else {
+                $payload['resident_message'] = $isModel ? $row->resident_message : $row['resident_message'];
+            }
+
+            return $payload;
+        })->values()->all();
     }
 }

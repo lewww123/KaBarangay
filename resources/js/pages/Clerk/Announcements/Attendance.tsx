@@ -380,7 +380,7 @@ function ClerkAttendanceSheet({
                         }
 
                         setQrInput('');
-                        router.reload({ only: ['attendances'] });
+                        router.visit(window.location.href, { only: ['attendances'], preserveState: true, preserveScroll: true, replace: true });
                     },
                     onError: (errors) => {
                         if (outcomeSettled) return;
@@ -501,7 +501,7 @@ function ClerkAttendanceSheet({
 
                         setManualResidentId('');
                         setScanEvent((event) => event + 1);
-                        router.reload({ only: ['attendances'] });
+                        router.visit(window.location.href, { only: ['attendances'], preserveState: true, preserveScroll: true, replace: true });
                     },
                     onError: (errors) => {
                         if (outcomeSettled) return;

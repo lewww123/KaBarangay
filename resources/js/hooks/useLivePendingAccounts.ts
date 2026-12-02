@@ -4,6 +4,7 @@ import axios from 'axios';
 export default function useLivePendingAccounts<T>(
     initial: T | undefined,
     query: string,
+    enabled: boolean = true,
 ) {
     const [snapshot, setSnapshot] = useState<{
         query: string;
@@ -17,6 +18,10 @@ export default function useLivePendingAccounts<T>(
     const generation = useRef(0);
 
     const refresh = useCallback(async () => {
+        if (!enabled) {
+            return;
+        }
+
         abort.current?.abort();
         const controller = new AbortController();
         abort.current = controller;
@@ -64,15 +69,23 @@ export default function useLivePendingAccounts<T>(
                 setRefreshing(false);
             }
         }
-    }, [query]);
+    }, [enabled, query]);
 
     useEffect(() => {
+        if (!enabled) {
+            generation.current++;
+            abort.current?.abort();
+            abort.current = null;
+            setRefreshing(false);
+            return;
+        }
+
         void refresh();
         const timer = window.setInterval(() => {
             if (document.visibilityState === 'visible' && !abort.current) {
                 void refresh();
             }
-        }, 5000);
+        }, 30000);
         const resume = () => {
             if (document.visibilityState === 'visible') void refresh();
         };
@@ -87,7 +100,7 @@ export default function useLivePendingAccounts<T>(
             generation.current++;
             abort.current?.abort();
         };
-    }, [refresh, initial]);
+    }, [enabled, refresh]);
 
     const current = snapshot?.query === query ? snapshot : null;
     return {

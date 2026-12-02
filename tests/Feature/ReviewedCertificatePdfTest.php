@@ -6,6 +6,7 @@ use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Support\CertificateTemplates;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Tests\Concerns\CreatesBarangayFixtures;
 use Tests\TestCase;
 
@@ -13,28 +14,31 @@ class ReviewedCertificatePdfTest extends TestCase
 {
     use CreatesBarangayFixtures, RefreshDatabase;
 
-    private function payload(): array
+    private function payload(array $overrides = []): array
     {
-        return [
+        $pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+        return array_merge([
             'certificate_type' => 'Barangay Clearance', 'resident_name' => 'Juan Cruz',
             'purok' => 'Purok 1', 'purpose' => 'School requirement',
-            'control_no' => now('Asia/Manila')->format('Y-m').'-0001', 'fee' => '50',
+            'control_no' => now('Asia/Manila')->format('Y-m').'-0001', 'fee' => '0',
             'output_format' => 'pdf',
-            'rendered_pdf' => base64_encode("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"),
-        ];
+            'rendered_pdf' => UploadedFile::fake()->createWithContent('reviewed.pdf', $pdf),
+            '_pdf_bytes' => $pdf,
+        ], $overrides);
     }
 
     public function test_catalog_certificate_can_issue_and_reprint_the_exact_reviewed_pdf_without_a_word_template(): void
     {
         $barangay = $this->createBarangay('One', 'ONE');
         $clerk = $this->createStaff($barangay, 'clerk');
-        Certificate::create(['barangay_id' => $barangay->id, 'name' => 'Barangay Clearance', 'code' => 'barangay-clearance', 'fee' => 50, 'is_active' => true]);
-        $response = $this->actingAs($clerk)->post('/clerk/generate-certificate', $this->payload())->assertOk();
+        Certificate::create(['barangay_id' => $barangay->id, 'name' => 'Barangay Clearance', 'code' => 'barangay-clearance', 'fee' => 0, 'is_active' => true]);
+        $payload = $this->payload();
+        $response = $this->actingAs($clerk)->post('/clerk/generate-certificate', $payload)->assertOk();
         $response->assertHeader('Content-Type', 'application/pdf')->assertHeader('X-Certificate-Issuance-Status', 'issued');
         $issuance = CertificateIssuance::sole();
         $path = $response->getFile()->getPathname();
         try {
-            $this->assertSame(base64_decode($this->payload()['rendered_pdf']), file_get_contents($path));
+            $this->assertSame($payload['_pdf_bytes'], file_get_contents($path));
             $this->assertArrayNotHasKey('rendered_pdf', $issuance->details['validated']);
             $again = $this->get('/clerk/certificates/issuances/'.$issuance->id.'/reprint')->assertOk();
             $again->assertHeader('Content-Type', 'application/pdf');
@@ -57,7 +61,9 @@ class ReviewedCertificatePdfTest extends TestCase
             $this->assertFalse(CertificateTemplates::isAvailable($type));
             $option = collect(CertificateTemplates::options())->firstWhere('value', $type);
             $this->assertTrue($option['available']);
-            $payload = [...$this->payload(), 'certificate_type' => $type, 'control_no' => now('Asia/Manila')->format('Y-m').'-0001',
+            $payload = $this->payload();
+            $payload = [...$payload, 'certificate_type' => $type, 'control_no' => now('Asia/Manila')->format('Y-m').'-0001',
+                'fee' => $type === 'Sari-sari Store' ? '1000' : '0',
                 'resident_id' => $resident->id, 'business_type' => 'Retailer - Fruits & Vegetables', 'or_number' => '3067093', 'amount_paid' => '1000', 'receipt_date' => '2026-11-02', 'business_name' => 'Test Store', 'business_address' => 'Purok 1',
                 'partner_full_name' => 'Maria Santos', 'partner_age' => '29', 'years_living_together' => '5'];
             $response = $this->actingAs($clerk)->post('/clerk/generate-certificate', $payload)->assertOk();
@@ -77,9 +83,9 @@ class ReviewedCertificatePdfTest extends TestCase
     public function test_marriage_pdf_still_requires_a_registered_resident_and_partner_details(): void
     {
         $clerk = $this->createStaff($this->createBarangay('One', 'ONE'), 'clerk');
-        $this->actingAs($clerk)->postJson('/clerk/generate-certificate', [...$this->payload(), 'certificate_type' => 'Marriage Cohabitation'])
+        $this->actingAs($clerk)->postJson('/clerk/generate-certificate', [...$this->payload(['fee' => '0']), 'certificate_type' => 'Marriage Cohabitation'])
             ->assertUnprocessable()->assertJsonValidationErrors(['partner_full_name', 'partner_age', 'years_living_together']);
-        $this->postJson('/clerk/generate-certificate', [...$this->payload(), 'certificate_type' => 'Marriage Cohabitation',
+        $this->postJson('/clerk/generate-certificate', [...$this->payload(['fee' => '0']), 'certificate_type' => 'Marriage Cohabitation',
             'partner_full_name' => 'Maria Santos', 'partner_age' => '29', 'years_living_together' => '5'])
             ->assertUnprocessable()->assertJsonValidationErrors('resident_id');
         $this->assertSame(0, CertificateIssuance::count());
@@ -101,7 +107,7 @@ class ReviewedCertificatePdfTest extends TestCase
         $clerk = $this->createStaff($this->createBarangay('One', 'ONE'), 'clerk');
         $this->actingAs($clerk)->postJson('/clerk/generate-certificate', [...$this->payload(), 'certificate_type' => 'Unknown'])
             ->assertUnprocessable()->assertJsonValidationErrors('certificate_type');
-        $this->postJson('/clerk/generate-certificate', [...$this->payload(), 'certificate_type' => 'Indigency', 'rendered_pdf' => base64_encode('not a PDF')])
+        $this->postJson('/clerk/generate-certificate', [...$this->payload(), 'certificate_type' => 'Indigency', 'rendered_pdf' => UploadedFile::fake()->createWithContent('bad.pdf', 'not a PDF')])
             ->assertUnprocessable()->assertJsonValidationErrors('rendered_pdf');
         $this->assertSame(0, CertificateIssuance::count());
     }

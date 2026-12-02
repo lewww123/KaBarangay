@@ -686,7 +686,7 @@ class AdminSectorManagementTest extends TestCase
         }
 
         // Non-terminal statuses must never contribute to either metric.
-        foreach (['Pending', 'Needs Action', 'For Payment', 'Processing', 'Ready for Claim'] as $index => $status) {
+        foreach (['Pending', 'For Payment', 'Processing', 'Ready for Claim'] as $index => $status) {
             $this->createCertificateRequest(
                 $this->barangay,
                 $this->purok,
@@ -831,7 +831,7 @@ class AdminSectorManagementTest extends TestCase
 
         // Every other status must be excluded from the list, not only from the
         // aggregate counts.
-        foreach (['Pending', 'Needs Action', 'For Payment', 'Processing', 'Ready for Claim'] as $index => $status) {
+        foreach (['Pending', 'For Payment', 'Processing', 'Ready for Claim'] as $index => $status) {
             $this->createCertificateRequest(
                 $this->barangay,
                 $this->purok,

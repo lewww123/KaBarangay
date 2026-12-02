@@ -9,6 +9,7 @@ use App\Models\Disbursement;
 use App\Models\DisclosurePeriod;
 use App\Models\FinancialAttachment;
 use App\Support\AllocationBalance;
+use App\Support\FinancialBudgetService;
 use App\Support\FinancialDisclosureExport;
 use App\Support\FinancialDisclosureFilters;
 use App\Support\FinancialDisclosureScope;
@@ -23,6 +24,10 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class FinancialDisclosureController extends Controller
 {
+    public function __construct(private readonly FinancialBudgetService $service)
+    {
+    }
+
     public function index(Request $request): Response
     {
         $barangayId = (int) ResidentContext::get()->barangay_id;
@@ -60,6 +65,14 @@ class FinancialDisclosureController extends Controller
                 'source' => $allocation->source,
                 'amount_approved' => round((float) $allocation->amount_approved, 2),
                 'amount_used' => round((float) ($allocation->used_total_sum ?? 0), 2),
+                'reserved_budget' => round((float) ($allocation->reserved_total_sum ?? 0), 2),
+                'available_for_disbursement' => round(
+                    (float) $allocation->amount_approved
+                    + (float) ($allocation->amendments_total_sum ?? 0)
+                    - (float) ($allocation->used_total_sum ?? 0)
+                    - (float) ($allocation->reserved_total_sum ?? 0),
+                    2,
+                ),
                 'remaining_balance' => round(
                     (float) $allocation->amount_approved
                     + (float) ($allocation->amendments_total_sum ?? 0)
@@ -94,6 +107,8 @@ class FinancialDisclosureController extends Controller
             ])
             ->all();
 
+        $budgetSummary = $this->service->summary($barangayId, (int) $period->year);
+
         return Inertia::render('Resident/FinancialDisclosure', [
             'period' => [
                 'year' => (int) $period->year,
@@ -106,6 +121,10 @@ class FinancialDisclosureController extends Controller
                 'collections' => round((float) collect($collections)->sum('amount'), 2),
                 'disbursements' => round((float) collect($disbursements)->sum('amount'), 2),
                 'available_balance' => round((float) collect($allocations)->sum('remaining_balance'), 2),
+                'reserved_budget' => round((float) collect($allocations)->sum('reserved_budget'), 2),
+                'available_for_disbursement' => round((float) collect($allocations)->sum('available_for_disbursement'), 2),
+                'reconciliation_required' => (bool) ($budgetSummary['reconciliation_required'] ?? true),
+                'has_annual_budget' => (bool) ($budgetSummary['has_annual_budget'] ?? false),
             ],
             'collections' => $collections,
             'disbursements' => $disbursements,

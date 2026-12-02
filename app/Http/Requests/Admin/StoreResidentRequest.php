@@ -16,12 +16,20 @@ class StoreResidentRequest extends FormRequest
 
     protected function prepareForValidation(): void
     {
-        $mobile = preg_replace('/[^0-9]/', '', (string) $this->mobile);
-        $email = trim((string) $this->email);
+        $mobileInput = $this->input('mobile');
+        $mobile = null;
 
-        if (strlen($mobile) === 12 && str_starts_with($mobile, '63')) {
-            $mobile = '0'.substr($mobile, 2);
+        if ($mobileInput !== null && trim((string) $mobileInput) !== '') {
+            $digits = (string) preg_replace('/[^0-9]/', '', (string) $mobileInput);
+
+            if (strlen($digits) === 12 && str_starts_with($digits, '63')) {
+                $digits = '0'.substr($digits, 2);
+            }
+
+            $mobile = $digits === '' ? trim((string) $mobileInput) : $digits;
         }
+
+        $email = trim((string) $this->email);
 
         $this->merge([
             'first_name' => trim((string) $this->first_name),
@@ -62,7 +70,7 @@ class StoreResidentRequest extends FormRequest
                 Rule::in(['Single', 'Married', 'Widowed', 'Separated']),
             ],
             'address_line' => ['required', 'string', 'max:500'],
-            'mobile' => ['required', 'regex:/^09\d{9}$/'],
+            'mobile' => ['nullable', 'regex:/^09\d{9}$/'],
             'email' => ['nullable', 'email:rfc', 'max:255'],
             'household_mode' => ['nullable', Rule::in(['none', 'new', 'existing'])],
             'household_id' => [
@@ -75,6 +83,19 @@ class StoreResidentRequest extends FormRequest
                 Rule::requiredIf(in_array($this->household_mode, ['new', 'existing'], true)),
                 'nullable', 'string', 'max:100',
             ],
+            'family_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('families', 'id')->where(function ($query) use ($barangayId): void {
+                    $query->where('barangay_id', $barangayId)
+                        ->whereNull('archived_at');
+
+                    if ($this->filled('household_id')) {
+                        $query->where('household_id', $this->household_id);
+                    }
+                }),
+            ],
+            'family_relationship' => ['nullable', 'string', 'max:100'],
         ];
     }
 
@@ -107,6 +128,22 @@ class StoreResidentRequest extends FormRequest
                     $validator->errors()->add(
                         'email',
                         'A resident with this email address already exists in your barangay.'
+                    );
+                }
+            }
+
+            if (! $validator->errors()->has('birthdate')) {
+                $potentialDuplicate = Resident::query()
+                    ->where('barangay_id', $barangayId)
+                    ->whereRaw('LOWER(first_name) = ?', [Str::lower((string) $this->first_name)])
+                    ->whereRaw('LOWER(last_name) = ?', [Str::lower((string) $this->last_name)])
+                    ->whereDate('birthdate', $this->birthdate)
+                    ->exists();
+
+                if ($potentialDuplicate) {
+                    $validator->errors()->add(
+                        'first_name',
+                        'A resident with this name and birthdate already exists. Review the masterlist before continuing.'
                     );
                 }
             }

@@ -30,7 +30,9 @@ class LuponDocumentController extends Controller
         $data = $request->validate(['issued_at' => ['required', 'date', 'before_or_equal:now'], 'content_reviewed' => ['required', 'accepted']]);
         DB::transaction(function () use ($document, $case, $data, $request) {
             $locked = LuponDocument::whereKey($document->id)->lockForUpdate()->firstOrFail();
-            if ($locked->issued_at) { return; }
+            if ($locked->issued_at) {
+                return;
+            }
             if ($locked->status !== 'ready' || ! $locked->path || ! Storage::disk('local')->exists($locked->path) || $case->payment_status === 'unpaid') {
                 throw ValidationException::withMessages(['document' => 'Prepare and review the document and verify actual payment before issuance.']);
             }

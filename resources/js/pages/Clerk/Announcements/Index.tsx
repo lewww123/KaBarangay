@@ -96,6 +96,7 @@ function ClerkAnnouncementsIndex({
     const [showModal, setShowModal] = useState(false);
     const [editingItem, setEditingItem] = useState<Announcement | null>(null);
     const [deletingId, setDeletingId] = useState<number | null>(null);
+    const [deleting, setDeleting] = useState(false);
     const [formType, setFormType] = useState<'event' | 'informational'>(
         forcedFormType ?? 'informational',
     );
@@ -211,8 +212,14 @@ function ClerkAnnouncementsIndex({
     };
 
     const handleDelete = (id: number) => {
+        if (deleting) return;
+        setDeleting(true);
         router.delete(`${basePath}/${id}`, {
+            preserveScroll: true,
+            preserveState: true,
             onSuccess: () => setDeletingId(null),
+            onError: () => {},
+            onFinish: () => setDeleting(false),
         });
     };
 
@@ -903,17 +910,19 @@ function ClerkAnnouncementsIndex({
                             <div className="flex justify-end gap-2 pt-2">
                                 <button
                                     type="button"
+                                    disabled={deleting}
                                     onClick={() => setDeletingId(null)}
-                                    className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-ink hover:bg-canvas"
+                                    className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-ink hover:bg-canvas disabled:opacity-50"
                                 >
                                     Cancel
                                 </button>
                                 <button
                                     type="button"
+                                    disabled={deleting}
                                     onClick={() => handleDelete(deletingId)}
-                                    className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                                    className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
                                 >
-                                    Confirm Delete
+                                    {deleting ? 'Deleting...' : 'Confirm Delete'}
                                 </button>
                             </div>
                         </div>

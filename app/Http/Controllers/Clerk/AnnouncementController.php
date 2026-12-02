@@ -230,17 +230,20 @@ class AnnouncementController extends Controller
     {
         $this->authorizeBarangay($request, $announcement);
         abort_unless(AnnouncementType::matchesKind($announcement, $kind), 404);
-        abort_if(
-            $announcement->completed_at !== null && AnnouncementType::isInformational($announcement),
-            409,
-            'Completed updates cannot be deleted.',
-        );
 
         $announcementId = $announcement->id;
         $barangayId = $announcement->barangay_id;
         $previousStatus = $announcement->approval_status;
+        $isInformational = AnnouncementType::isInformational($announcement);
+        $hasLinkedRecords = $announcement->attendances()->exists()
+            || $announcement->approvalLogs()->exists();
 
-        $announcement->delete();
+        DB::transaction(function () use ($announcement, $hasLinkedRecords): void {
+            // Soft-delete preserves linked attendance/approval/history records.
+            // For completed updates or any record with history, this is the safe
+            // archival/removal path from the active list.
+            $announcement->delete();
+        });
 
         $this->recordAnnouncementDeletionAudit(
             $announcementId,
@@ -250,7 +253,11 @@ class AnnouncementController extends Controller
             $request->ip(),
         );
 
-        return redirect()->back()->with('success', 'Announcement deleted successfully.');
+        $message = $isInformational
+            ? 'Barangay update deleted successfully.'
+            : 'Announcement deleted successfully.';
+
+        return redirect()->back()->with('success', $message);
     }
 
     public function getAttendanceSheet(Request $request, Announcement $announcement)

@@ -26,6 +26,7 @@ class CertificateTemplates
         'Scholarship Certificate' => 'scholarship',
         'Tricycle' => 'tricycle',
         'Sari-sari Store' => 'sari_sari_store',
+        'Certificate of No Derogatory Record' => 'no_derogatory_record',
     ];
 
     /**
@@ -78,6 +79,15 @@ class CertificateTemplates
      * @return array<int, string>
      */
     public static function types(): array
+    {
+        $types = array_keys(self::FILES);
+        if (!config('record_verification.certificate_type_enabled', false)) {
+            $types = array_values(array_filter($types, fn($t) => $t !== 'Certificate of No Derogatory Record'));
+        }
+        return $types;
+    }
+
+    public static function allTypes(): array
     {
         return array_keys(self::FILES);
     }

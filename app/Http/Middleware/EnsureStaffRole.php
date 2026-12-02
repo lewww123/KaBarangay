@@ -44,35 +44,40 @@ class EnsureStaffRole
             return $this->unauthenticated($request);
         }
 
-        try {
-            $assignment = StaffAssignment::query()
-                ->whereKey($assignmentId)
-                ->where('is_active', true)
-                ->where('user_id', $user->id)
-                ->where('barangay_id', $user->barangay_id)
-                ->where('resident_id', $user->resident_id)
-                // Strict parity with User::hasActiveAssignment(): re-validate the
-                // user row so a cached model cannot outlive a bulk deactivation,
-                // and fail closed on missing barangay/resident/account relations.
-                ->whereHas('user', fn ($query) => $query
-                    ->where('status', 'active')
-                    ->where('barangay_id', $user->barangay_id)
-                    ->where('resident_id', $user->resident_id))
-                ->whereHas('barangay', fn ($barangay) => $barangay->where('is_active', true))
-                ->whereHas('resident', fn ($resident) => $resident
-                    ->where('barangay_id', $user->barangay_id)
-                    ->where('status', 'active')
-                    ->whereHas('account', fn ($account) => $account->where('is_active', true)))
-                ->select(['id', 'department'])
-                ->first();
-        } catch (QueryException|ConnectionException|PDOException $exception) {
-            if (! OfflineDegraded::causedByDatabaseLoss($exception)) {
-                throw $exception;
-            }
+        $assignment = $request->attributes->get('staff.assignment');
 
-            // The account database is unavailable, so this assignment cannot be verified.
-            // Keep the session intact and degrade instead of falsely denying or logging out.
-            return OfflineDegraded::respond($request, $exception);
+        if (! $assignment instanceof StaffAssignment || (int) $assignment->id !== (int) $assignmentId) {
+            try {
+                $assignment = StaffAssignment::query()
+                    ->whereKey($assignmentId)
+                    ->where('is_active', true)
+                    ->where('user_id', $user->id)
+                    ->where('barangay_id', $user->barangay_id)
+                    ->where('resident_id', $user->resident_id)
+                    // Strict parity with User::hasActiveAssignment(): re-validate the
+                    // user row so a cached model cannot outlive a bulk deactivation,
+                    // and fail closed on missing barangay/resident/account relations.
+                    ->whereHas('user', fn ($query) => $query
+                        ->where('status', 'active')
+                        ->where('barangay_id', $user->barangay_id)
+                        ->where('resident_id', $user->resident_id))
+                    ->whereHas('barangay', fn ($barangay) => $barangay->where('is_active', true))
+                    ->whereHas('resident', fn ($resident) => $resident
+                        ->where('barangay_id', $user->barangay_id)
+                        ->where('status', 'active')
+                        ->whereHas('account', fn ($account) => $account->where('is_active', true)))
+                    ->with('barangay:id,name')
+                    ->select(['id', 'user_id', 'barangay_id', 'resident_id', 'department'])
+                    ->first();
+            } catch (QueryException|ConnectionException|PDOException $exception) {
+                if (! OfflineDegraded::causedByDatabaseLoss($exception)) {
+                    throw $exception;
+                }
+
+                // The account database is unavailable, so this assignment cannot be verified.
+                // Keep the session intact and degrade instead of falsely denying or logging out.
+                return OfflineDegraded::respond($request, $exception);
+            }
         }
 
         if (! $assignment) {
@@ -81,6 +86,8 @@ class EnsureStaffRole
 
             return $this->unauthenticated($request);
         }
+
+        $request->attributes->set('staff.assignment', $assignment);
 
         // Authorization based strictly on the selected assignment's department
         $department = $assignment->department;

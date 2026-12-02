@@ -621,9 +621,11 @@ class AnnouncementLifecycleAndCompletionTest extends TestCase
             'completed_at' => now(),
         ]);
         $this->actingAs($clerk)
+            ->from('/clerk/announcements')
             ->delete('/clerk/announcements/'.$completedUpdate->id)
-            ->assertStatus(409);
-        $this->assertDatabaseHas('announcements', ['id' => $completedUpdate->id]);
+            ->assertRedirect('/clerk/announcements')
+            ->assertSessionHas('success');
+        $this->assertSoftDeleted('announcements', ['id' => $completedUpdate->id]);
     }
 
     public function test_repeated_completion_is_idempotent_and_preserves_first_actor_and_timestamp(): void

@@ -58,20 +58,25 @@ class ClerkCertificateTransitionTest extends TestCase
         $processingAt = $request->refresh()->processing_at;
         $this->assertNotNull($processingAt);
 
-        // 2. Issuance creation advances to For Payment (when fee > 0)
-        $this->createIssuance($request, $clerk);
-        CertificateRequestWorkflow::apply($request, 'For Payment', 'Certificate generated. Payment required before claiming.');
-        $this->assertSame('For Payment', $request->refresh()->status);
+        // 2. Fee assessment and explicit request move the request to For Payment
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
-        // 3. Dedicated payment confirmation records the collection and advances to Ready for Claim
+        // 3. Dedicated payment confirmation records the collection; Ready for Claim happens after generation
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
             ->assertOk();
+        $this->assertSame('Processing', $request->refresh()->status);
+        $this->assertNotNull($request->refresh()->payment_confirmed_at);
+
+        // 4. Issuance advances the paid request to Ready for Claim
+        $this->createIssuance($request, $clerk);
+        CertificateRequestWorkflow::apply($request, 'Ready for Claim', 'Certificate generated and ready for claiming.');
         $this->assertSame('Ready for Claim', $request->refresh()->status);
         $readyForClaimAt = $request->refresh()->ready_for_claim_at;
         $this->assertNotNull($readyForClaimAt);
 
-        // 4. Dedicated release confirmation advances to Released
+        // 5. Dedicated release confirmation advances to Released
         $this->actingAs($clerk)
             ->postJson($this->releaseUrl($request), [
                 'confirm_handover' => true,
@@ -154,19 +159,17 @@ class ClerkCertificateTransitionTest extends TestCase
         $this->assertNull($request->refresh()->admin_note);
     }
 
-    public function test_correction_path_through_needs_action_is_allowed(): void
+    public function test_pending_can_move_to_processing(): void
     {
         $request = $this->createRequest('CORR-001');
         $clerk = $this->createStaff($this->barangay, 'clerk');
 
         $this->actingAs($clerk)
             ->patchJson($this->statusUrl($request), [
-                'status' => 'Needs Action',
-                'admin_note' => 'Missing signature',
+                'status' => 'Processing',
+                'admin_note' => 'Processing started',
             ])
             ->assertOk();
-
-        $this->transition($clerk, $request, 'Processing');
 
         $request->refresh();
 
@@ -259,26 +262,36 @@ class ClerkCertificateTransitionTest extends TestCase
         $this->assertSame('Pending', $request->refresh()->status);
     }
 
-    public function test_for_payment_is_skipped_for_zero_fee_requests(): void
+    public function test_generation_only_uses_payment_when_the_assessment_is_paid(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
 
-        // Zero fee request: after issuance, moves directly to Ready for Claim
-        $zeroFeeRequest = $this->createRequest('ZERO-001', ['fee' => 0]);
-        $this->transition($clerk, $zeroFeeRequest, 'Processing');
-        $this->createIssuance($zeroFeeRequest, $clerk, 0);
+        // Free assessment: issuance moves directly to Ready for Claim
+        $freeRequest = $this->createRequest('ZERO-001', ['fee' => 0]);
+        $this->transition($clerk, $freeRequest, 'Processing');
+        $this->assessFee($clerk, $freeRequest, '0');
+        $this->createIssuance($freeRequest, $clerk, 0);
 
-        CertificateRequestWorkflow::apply($zeroFeeRequest, 'Ready for Claim', 'Certificate generated and ready for claiming.');
-        $this->assertSame('Ready for Claim', $zeroFeeRequest->refresh()->status);
-        $this->assertNotNull($zeroFeeRequest->ready_for_claim_at);
+        CertificateRequestWorkflow::apply($freeRequest, 'Ready for Claim', 'Certificate generated and ready for claiming.');
+        $this->assertSame('Ready for Claim', $freeRequest->refresh()->status);
+        $this->assertNotNull($freeRequest->ready_for_claim_at);
+        $this->assertNull(Collection::query()->where('certificate_request_id', $freeRequest->id)->value('id'));
 
-        // Paid fee request: after issuance, moves to For Payment
+        // Paid assessment: payment must be confirmed before issuance
         $paidRequest = $this->createRequest('PAID-001', ['fee' => 50]);
         $this->transition($clerk, $paidRequest, 'Processing');
+        $this->assessFee($clerk, $paidRequest, '50');
+        $this->requestPayment($clerk, $paidRequest);
+
+        $this->actingAs($clerk)
+            ->postJson($this->confirmPaymentUrl($paidRequest), $this->paymentPayload($paidRequest))
+            ->assertOk();
+
         $this->createIssuance($paidRequest, $clerk, 50);
 
-        CertificateRequestWorkflow::apply($paidRequest, 'For Payment', 'Certificate generated. Payment required before claiming.');
-        $this->assertSame('For Payment', $paidRequest->refresh()->status);
+        CertificateRequestWorkflow::apply($paidRequest, 'Ready for Claim', 'Certificate generated and ready for claiming.');
+        $this->assertSame('Ready for Claim', $paidRequest->refresh()->status);
+        $this->assertNotNull(Collection::query()->where('certificate_request_id', $paidRequest->id)->value('id'));
     }
 
     public function test_generic_status_cannot_set_protected_statuses(): void
@@ -307,36 +320,29 @@ class ClerkCertificateTransitionTest extends TestCase
         $this->assertSame('Pending', $request->refresh()->status);
     }
 
-    public function test_generic_status_cannot_move_for_payment_back_to_processing(): void
+    public function test_for_payment_unpaid_can_move_back_to_processing(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest('PAY-BYPASS-001', ['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
 
         $this->actingAs($clerk)
             ->patchJson($this->statusUrl($request), ['status' => 'Processing'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
+            ->assertOk();
 
         $fresh = $request->refresh();
 
-        $this->assertSame('For Payment', $fresh->status);
-        $this->assertNull($fresh->processing_at);
+        $this->assertSame('Processing', $fresh->status);
     }
 
-    public function test_for_payment_can_still_move_to_needs_action_for_correction(): void
+    public function test_for_payment_can_move_back_to_processing_for_correction(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest('PAY-CORR-001', ['status' => 'For Payment']);
         $this->createIssuance($request, $clerk);
 
         $this->actingAs($clerk)
-            ->patchJson($this->statusUrl($request), ['status' => 'Needs Action'])
+            ->patchJson($this->statusUrl($request), ['status' => 'Processing'])
             ->assertOk();
-
-        $this->assertSame('Needs Action', $request->refresh()->status);
-
-        $this->transition($clerk, $request, 'Processing');
 
         $this->assertSame('Processing', $request->refresh()->status);
     }
@@ -382,14 +388,8 @@ class ClerkCertificateTransitionTest extends TestCase
             ->assertUnprocessable()
             ->assertJsonValidationErrors('status');
 
-        $request->update(['status' => 'For Payment']);
-
-        $this->actingAs($clerk)
-            ->postJson($this->confirmPaymentUrl($request), $payload)
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors('status');
-
-        $this->createIssuance($request, $clerk);
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
         $withoutConfirmation = $payload;
         unset($withoutConfirmation['confirm_payment']);
@@ -424,11 +424,11 @@ class ClerkCertificateTransitionTest extends TestCase
             ->postJson($this->confirmPaymentUrl($request), $payload)
             ->assertOk()
             ->assertJson([
-                'status' => 'Ready for Claim',
+                'status' => 'Processing',
             ]);
 
-        $this->assertSame('Ready for Claim', $request->refresh()->status);
-        $this->assertNotNull($request->ready_for_claim_at);
+        $this->assertSame('Processing', $request->refresh()->status);
+        $this->assertNotNull($request->refresh()->payment_confirmed_at);
         $this->assertSame(1, Collection::query()->where('certificate_request_id', $request->id)->count());
 
         $this->actingAs($clerk)
@@ -441,8 +441,8 @@ class ClerkCertificateTransitionTest extends TestCase
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest('PAY-ROLLBACK-001');
-        $request->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
         $payload = $this->paymentPayload($request);
 
@@ -466,7 +466,8 @@ class ClerkCertificateTransitionTest extends TestCase
         $request->refresh();
 
         $this->assertSame('For Payment', $request->status);
-        $this->assertNull($request->ready_for_claim_at);
+        $this->assertNull($request->processing_at);
+        $this->assertNull($request->payment_confirmed_at);
         $this->assertNull($request->collection_id);
         $this->assertSame(0, Collection::query()->where('certificate_request_id', $request->id)->count());
     }
@@ -475,8 +476,8 @@ class ClerkCertificateTransitionTest extends TestCase
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest('PAY-WAIVE-001');
-        $request->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), [
@@ -498,15 +499,16 @@ class ClerkCertificateTransitionTest extends TestCase
             'is_waived' => true,
             'waive_reason' => 'Approved indigency waiver',
         ]);
-        $this->assertSame('Ready for Claim', $request->fresh()->status);
+        $this->assertSame('Processing', $request->fresh()->status);
+        $this->assertNotNull($request->fresh()->payment_confirmed_at);
     }
 
     public function test_show_endpoint_includes_recorded_collection_details(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest('PAY-SHOW-001');
-        $request->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
@@ -519,7 +521,9 @@ class ClerkCertificateTransitionTest extends TestCase
             ->assertOk()
             ->assertJsonPath('collection.id', $collection->id)
             ->assertJsonPath('collection.or_number', $collection->or_number)
-            ->assertJsonPath('collection.status', 'Verified');
+            ->assertJsonPath('collection.status', 'Verified')
+            ->assertJsonPath('payment.orNumber', $collection->or_number)
+            ->assertJsonPath('payment.amount', '50.00');
     }
 
     public function test_certificate_collection_cannot_be_voided_after_ready_for_claim(): void
@@ -527,12 +531,15 @@ class ClerkCertificateTransitionTest extends TestCase
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $admin = $this->createStaff($this->barangay, 'admin');
         $request = $this->createRequest('PAY-VOID-001');
-        $request->update(['status' => 'For Payment']);
-        $this->createIssuance($request, $clerk);
+        $this->assessFee($clerk, $request, '50');
+        $this->requestPayment($clerk, $request);
 
         $this->actingAs($clerk)
             ->postJson($this->confirmPaymentUrl($request), $this->paymentPayload($request))
             ->assertOk();
+
+        $this->createIssuance($request, $clerk);
+        CertificateRequestWorkflow::apply($request, 'Ready for Claim', 'Certificate generated and ready for claiming.');
 
         $collection = Collection::query()->where('certificate_request_id', $request->id)->firstOrFail();
 
@@ -694,19 +701,17 @@ class ClerkCertificateTransitionTest extends TestCase
         $this->assertSame('For Payment', $request->status);
     }
 
-    public function test_needs_action_cannot_return_to_pending(): void
+    public function test_released_cannot_return_to_pending(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest('CORR-002');
-
-        $this->transition($clerk, $request, 'Needs Action');
+        $request = $this->createRequest('TERM-002', ['status' => 'Released']);
 
         $this->actingAs($clerk)
             ->patchJson($this->statusUrl($request), ['status' => 'Pending'])
             ->assertUnprocessable()
             ->assertJsonValidationErrors('status');
 
-        $this->assertSame('Needs Action', $request->refresh()->status);
+        $this->assertSame('Released', $request->refresh()->status);
     }
 
     public function test_resident_submission_cannot_set_a_status(): void
@@ -784,6 +789,28 @@ class ClerkCertificateTransitionTest extends TestCase
         $this->actingAs($clerk)
             ->patchJson($this->statusUrl($request), ['status' => $status])
             ->assertOk();
+    }
+
+    private function assessFee($clerk, CertificateRequest $request, string $fee): void
+    {
+        $fresh = $request->fresh();
+
+        $this->actingAs($clerk)
+            ->patchJson('/clerk/certificates/requests/'.$request->id.'/assess-fee', [
+                'fee' => $fee,
+                'expected_fee' => (string) $fresh->fee,
+                'updated_at' => $fresh->updated_at?->toJSON(),
+                'assessment_version' => 0,
+            ])
+            ->assertOk();
+    }
+
+    private function requestPayment($clerk, CertificateRequest $request): void
+    {
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/request-payment')
+            ->assertOk()
+            ->assertJson(['status' => 'For Payment']);
     }
 
     private function statusUrl(CertificateRequest $request): string

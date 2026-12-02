@@ -1,7 +1,7 @@
-import { createContext, useContext, useEffect, useRef } from 'react';
-import { waitForCertificateAssets } from '@/lib/certificateDocument';
-import type { ReactNode } from 'react';
-import CertificateDocumentPreview from './CertificateDocumentPreview';
+import { createContext, useContext, useEffect, useRef } from "react";
+import { waitForCertificateAssets } from "@/lib/certificateDocument";
+import type { ReactNode } from "react";
+import CertificateDocumentPreview from "./CertificateDocumentPreview";
 
 export type CertificateBranding = {
     cityLogoPath: string | null;
@@ -11,8 +11,30 @@ export type CertificateBranding = {
 };
 
 export type CertificateOfficial = { id: number; name: string; title: string };
+export type CertificatePayment = {
+    orNumber?: string | null;
+    amount?: string | number | null;
+    date?: string | null;
+    verifiedBy?: string | null;
+    waived?: boolean;
+};
 export const officialNameKey = (name: string) =>
-    name.trim().replace(/\s+/g, ' ').toLowerCase();
+    name.trim().replace(/\s+/g, " ").toLowerCase();
+const formatCertificatePaymentDate = (date?: string | null): string =>
+    date && String(date).trim() !== ""
+        ? String(date).split("-").reverse().join("-")
+        : "____________";
+export const hasConfirmedCertificatePayment = (
+    payment?: CertificatePayment | null,
+): boolean =>
+    Boolean(payment) &&
+    !payment?.waived &&
+    Boolean(payment?.orNumber && String(payment.orNumber).trim() !== "") &&
+    payment?.amount !== null &&
+    payment?.amount !== undefined &&
+    String(payment.amount).trim() !== "" &&
+    Number(payment.amount) > 0 &&
+    Boolean(payment?.date && String(payment.date).trim() !== "");
 const CaptainContext = createContext<CertificateOfficial | null>(null);
 
 type Props = {
@@ -23,14 +45,15 @@ type Props = {
     liveContent?: ReactNode;
     certificateType?: string;
     branding: CertificateBranding;
+    payment?: CertificatePayment | null;
     onReady: (ready: boolean) => void;
 };
 
 const ARTWORK = {
-    top: '/certificate-branding/image001.png',
-    overlay: '/certificate-branding/image003.png',
-    cityLogo: '/certificate-branding/image002.png',
-    barangayLogo: '/certificate-branding/barangay-seal.png',
+    top: "/certificate-branding/image001.png",
+    overlay: "/certificate-branding/image003.png",
+    cityLogo: "/certificate-branding/image002.png",
+    barangayLogo: "/certificate-branding/barangay-seal.png",
 };
 
 /** Print-ready government certificate shell around the rendered document body. */
@@ -40,10 +63,12 @@ export default function BrandedCertificatePreview({
     liveContent,
     certificateType,
     punong_barangay = null,
-    controlNumber = '',
+    controlNumber = "",
+    payment = null,
 }: Props) {
     const sheetRef = useRef<HTMLElement>(null);
     const hasLiveContent = Boolean(liveContent);
+    const confirmedPayment = hasConfirmedCertificatePayment(payment);
     useEffect(() => {
         if (!hasLiveContent) return;
         let active = true;
@@ -61,7 +86,14 @@ export default function BrandedCertificatePreview({
             active = false;
         };
     }, [body, certificateType, hasLiveContent, onReady]);
-    if (['Business Clearance', 'Barangay Certification', 'Sicsican Indigency', 'Sicsican Clearance'].includes(certificateType || ''))
+    if (
+        [
+            "Business Clearance",
+            "Barangay Certification",
+            "Sicsican Indigency",
+            "Sicsican Clearance",
+        ].includes(certificateType || "")
+    )
         return (
             <div className="certificate-preview-frame">
                 <style>
@@ -78,15 +110,16 @@ export default function BrandedCertificatePreview({
                 </article>
             </div>
         );
-    const isTricycle = certificateType === 'Tricycle';
-    const isStore = certificateType === 'Sari-sari Store';
+    const isTricycle = certificateType === "Tricycle";
+    const isStore = certificateType === "Sari-sari Store";
     const isPermit = isTricycle || isStore;
+    const isMarriage = certificateType === "Marriage Cohabitation";
     return (
         <div className="certificate-preview-frame">
             <article
                 ref={sheetRef}
                 id="certificate-print-sheet"
-                className={`certificate-print-sheet isolate mx-auto overflow-hidden bg-white text-ink-strong shadow-lg ${isStore ? 'tricycle-sheet sari-store-sheet' : isTricycle ? 'tricycle-sheet' : ''}`}
+                className={`certificate-print-sheet isolate mx-auto overflow-hidden bg-white text-ink-strong shadow-lg ${isStore ? "tricycle-sheet sari-store-sheet" : isTricycle ? "tricycle-sheet" : ""}`}
             >
                 <style>{`
                 .certificate-preview-frame { --certificate-scale: min(0.55, var(--certificate-fit-scale, 0.55)); width: calc(210mm * var(--certificate-scale)); height: calc(297mm * var(--certificate-scale)); margin: 0 auto; position: relative; flex: none; }
@@ -251,6 +284,7 @@ export default function BrandedCertificatePreview({
                 .certificate-store-copy .certificate-note:last-child { bottom: 1mm; }
                 .certificate-control-box { position: absolute; z-index: 10; top: 219mm; left: 14mm; padding: 1.5mm 2.5mm; min-width: 55mm; border: .25mm solid #000; box-sizing: border-box; font: bold 10pt/1.2 "Times New Roman", Times, serif; color: #000; }
                 .certificate-control-top { top: 62mm; left: auto; right: 8mm; }
+                .certificate-payment-box { top: 219mm; left: 14mm; min-width: 64mm; }
                 @media print {
                     @page { size: A4; margin: 0; }
                     body * { visibility: hidden; }
@@ -271,9 +305,9 @@ export default function BrandedCertificatePreview({
                 <img
                     src={
                         isStore
-                            ? '/certificate-branding/sari-sari/header.svg'
+                            ? "/certificate-branding/sari-sari/header.svg"
                             : isTricycle
-                              ? '/certificate-branding/tricycle/image1.png'
+                              ? "/certificate-branding/tricycle/image1.png"
                               : ARTWORK.top
                     }
                     alt=""
@@ -283,9 +317,9 @@ export default function BrandedCertificatePreview({
                 <img
                     src={
                         isStore
-                            ? '/certificate-branding/sari-sari/footer.svg'
+                            ? "/certificate-branding/sari-sari/footer.svg"
                             : isTricycle
-                              ? '/certificate-branding/tricycle/image5.png'
+                              ? "/certificate-branding/tricycle/image5.png"
                               : ARTWORK.overlay
                     }
                     alt=""
@@ -313,7 +347,7 @@ export default function BrandedCertificatePreview({
                     <Logo
                         src={
                             isPermit
-                                ? '/certificate-branding/tricycle/image3.png'
+                                ? "/certificate-branding/tricycle/image3.png"
                                 : ARTWORK.barangayLogo
                         }
                         alt="Barangay San Jose seal"
@@ -328,7 +362,7 @@ export default function BrandedCertificatePreview({
                     <Logo
                         src={
                             isPermit
-                                ? '/certificate-branding/tricycle/image4.png'
+                                ? "/certificate-branding/tricycle/image4.png"
                                 : ARTWORK.cityLogo
                         }
                         alt="City of Puerto Princesa seal"
@@ -337,21 +371,21 @@ export default function BrandedCertificatePreview({
                 </header>
 
                 <div
-                    className={`certificate-shell-content ${certificateType === 'Scholarship Certificate' ? 'certificate-scholarship' : certificateType === 'Residency' ? 'certificate-residency' : certificateType === 'Delayed PSA Registration' ? 'certificate-delayed-psa' : isPermit ? 'certificate-tricycle' : ''}`}
+                    className={`certificate-shell-content ${certificateType === "Scholarship Certificate" ? "certificate-scholarship" : certificateType === "Residency" ? "certificate-residency" : certificateType === "Delayed PSA Registration" ? "certificate-delayed-psa" : isPermit ? "certificate-tricycle" : ""}`}
                 >
                     {liveContent ? (
                         <div
-                            className={`certificate-live-copy ${punong_barangay?.title === 'Barangay Kagawad, OIC' ? 'certificate-oic' : ''}`}
+                            className={`certificate-live-copy ${punong_barangay?.title === "Barangay Kagawad, OIC" ? "certificate-oic" : ""}`}
                         >
                             <h1>CERTIFICATION</h1>
-                            {['Indigency', 'Scholarship Certificate'].includes(
-                                certificateType || '',
+                            {["Indigency", "Scholarship Certificate"].includes(
+                                certificateType || "",
                             ) && (
                                 <p className="certificate-subtitle">
                                     {certificateType ===
-                                    'Scholarship Certificate'
-                                        ? 'INDIGENT CERTIFICATE'
-                                        : '(Indigent Certificate)'}
+                                    "Scholarship Certificate"
+                                        ? "INDIGENT CERTIFICATE"
+                                        : "(Indigent Certificate)"}
                                 </p>
                             )}
                             <CaptainContext.Provider value={punong_barangay}>
@@ -367,16 +401,99 @@ export default function BrandedCertificatePreview({
                 </div>
 
                 {liveContent &&
-                    !['Sari-sari Store', 'Tricycle'].includes(
-                        certificateType || '',
+                    !["Sari-sari Store", "Tricycle"].includes(
+                        certificateType || "",
                     ) && (
                         <div
-                            className={`certificate-control-box ${certificateType === 'Marriage Cohabitation' ? 'certificate-control-top' : ''}`}
+                            className={`certificate-control-box ${isMarriage ? "certificate-control-top" : ""}`}
                         >
-                            CONTROL NO.:{' '}
-                            <u>{controlNumber || '____________'}</u>
+                            {confirmedPayment && !isMarriage ? (
+                                <>
+                                    <div>
+                                        CONTROL NO.:{" "}
+                                        <u>{controlNumber || "____________"}</u>
+                                    </div>
+                                    <div>
+                                        OR NUMBER: <u>{payment?.orNumber}</u>
+                                    </div>
+                                    <div>
+                                        DATE:{" "}
+                                        <u>
+                                            {formatCertificatePaymentDate(
+                                                payment?.date,
+                                            )}
+                                        </u>
+                                    </div>
+                                    <div>
+                                        AMOUNT PD.:{" "}
+                                        <u>
+                                            ₱{" "}
+                                            {Number(
+                                                payment?.amount,
+                                            ).toLocaleString("en-PH", {
+                                                minimumFractionDigits: 2,
+                                                maximumFractionDigits: 2,
+                                            })}
+                                        </u>
+                                    </div>
+                                </>
+                            ) : (
+                                <>
+                                    <div>
+                                        CONTROL NO.:{" "}
+                                        <u>{controlNumber || "____________"}</u>
+                                    </div>
+                                    <div>
+                                        DATE:{" "}
+                                        <u>{formatCertificatePaymentDate(payment?.date) !== "____________" ? formatCertificatePaymentDate(payment?.date) : formatCertificatePaymentDate(new Date().toISOString().slice(0, 10))}</u>
+                                    </div>
+                                </>
+                            )}
                         </div>
                     )}
+
+                {liveContent && isMarriage && (
+                    <div className="certificate-control-box certificate-payment-box">
+                        {confirmedPayment ? (
+                            <>
+                                <div>
+                                    CONTROL NO.:{" "}
+                                    <u>{controlNumber || "____________"}</u>
+                                </div>
+                                <div>
+                                    O.R NO.: <u>{payment?.orNumber}</u>
+                                </div>
+                                <div>
+                                    O.R DATE:{" "}
+                                    <u>{formatCertificatePaymentDate(payment?.date)}</u>
+                                </div>
+                                <div>
+                                    AMOUNT PD: P{" "}
+                                    <u>
+                                        {Number(payment?.amount).toLocaleString(
+                                            "en-PH",
+                                            {
+                                                minimumFractionDigits: 2,
+                                                maximumFractionDigits: 2,
+                                            },
+                                        )}
+                                    </u>
+                                </div>
+                            </>
+                        ) : (
+                            <>
+                                <div>
+                                    CONTROL NO.:{" "}
+                                    <u>{controlNumber || "____________"}</u>
+                                </div>
+                                <div>
+                                    DATE:{" "}
+                                    <u>{formatCertificatePaymentDate(payment?.date) !== "____________" ? formatCertificatePaymentDate(payment?.date) : formatCertificatePaymentDate(new Date().toISOString().slice(0, 10))}</u>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                )}
             </article>
         </div>
     );
@@ -385,7 +502,7 @@ export default function BrandedCertificatePreview({
 function Logo({
     src,
     alt,
-    className = 'certificate-shell-logo',
+    className = "certificate-shell-logo",
 }: {
     src: string;
     alt: string;
@@ -399,9 +516,9 @@ export function CaptainSignature() {
     return (
         <div className="certificate-signature">
             <p className="font-semibold">
-                {official?.name.toUpperCase() || '___________________'}
+                {official?.name.toUpperCase() || "___________________"}
             </p>
-            <p>{official?.title || 'Punong Barangay'}</p>
+            <p>{official?.title || "Punong Barangay"}</p>
         </div>
     );
 }

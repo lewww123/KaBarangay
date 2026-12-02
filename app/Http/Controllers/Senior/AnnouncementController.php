@@ -233,17 +233,16 @@ class AnnouncementController extends Controller
             abort(403, 'Unauthorized action.');
         }
         abort_unless(AnnouncementType::matchesKind($announcement, $kind), 404);
-        abort_if(
-            $announcement->completed_at !== null && AnnouncementType::isInformational($announcement),
-            409,
-            'Completed updates cannot be deleted.',
-        );
 
         $announcementId = $announcement->id;
         $barangayId = $announcement->barangay_id;
         $previousStatus = $announcement->approval_status;
+        $isInformational = AnnouncementType::isInformational($announcement);
 
-        $announcement->delete();
+        DB::transaction(function () use ($announcement): void {
+            // Soft-delete preserves linked attendance/approval/history records.
+            $announcement->delete();
+        });
 
         $this->recordAnnouncementDeletionAudit(
             $announcementId,
@@ -253,7 +252,11 @@ class AnnouncementController extends Controller
             $request->ip(),
         );
 
-        return redirect()->back()->with('success', 'Announcement deleted successfully.');
+        $message = $isInformational
+            ? 'Barangay update deleted successfully.'
+            : 'Announcement deleted successfully.';
+
+        return redirect()->back()->with('success', $message);
     }
 
     public function getAttendanceSheet(Request $request, Announcement $announcement)

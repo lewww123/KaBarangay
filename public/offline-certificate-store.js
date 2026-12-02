@@ -338,20 +338,31 @@
             clearTimeout(timer);
         }
     };
-    const sync = async () => {
+    const fetchOfflineSession = (known) => {
+        if (known) return Promise.resolve(known);
+        const root = globalThis;
+        if (root.__kbOfflineSessionPromise)
+            return root.__kbOfflineSessionPromise;
+        let request;
+        request = timedFetch('/offline/session', {
+            headers: { Accept: 'application/json' },
+        })
+            .then((response) => response.json())
+            .catch(() => null)
+            .finally(() => {
+                if (root.__kbOfflineSessionPromise === request)
+                    root.__kbOfflineSessionPromise = null;
+            });
+        root.__kbOfflineSessionPromise = request;
+        return request;
+    };
+    const sync = async (knownSession) => {
         const session = await active();
         const token = crypto.randomUUID();
         if (!(await lease(session.owner, token))) return { busy: true };
         try {
-            let server;
-            try {
-                const response = await timedFetch('/offline/session', {
-                    headers: { Accept: 'application/json' },
-                });
-                server = await response.json();
-            } catch {
-                return { offline: true };
-            }
+            const server = await fetchOfflineSession(knownSession);
+            if (!server) return { offline: true };
             // The server could not read account state: keep every queued item and retry later
             // instead of treating an unavailable database as a changed account.
             if (server?.identity === 'unresolved') return { offline: true };

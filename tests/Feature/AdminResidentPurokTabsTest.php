@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Models\Barangay;
+use App\Models\Family;
+use App\Models\Household;
 use App\Models\Purok;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\Concerns\CreatesBarangayFixtures;
@@ -252,6 +254,31 @@ class AdminResidentPurokTabsTest extends TestCase
             });
     }
 
+    public function test_pagination_uses_clean_page_parameter(): void
+    {
+        foreach (range(1, 31) as $i) {
+            $this->createResident($this->barangay, $this->purok, [
+                'mobile' => '0917988'.str_pad((string) $i, 4, '0', STR_PAD_LEFT),
+                'last_name' => 'Clean Page '.str_pad((string) $i, 2, '0', STR_PAD_LEFT),
+            ]);
+        }
+
+        $admin = $this->createStaff($this->barangay, 'admin');
+
+        $this->actingAs($admin)
+            ->get('/admin/residents?page=2')
+            ->assertOk()
+            ->assertInertia(function ($page) {
+                $props = $page->toArray()['props'];
+                $next = $props['allResidents']['next_page_url'];
+
+                $this->assertSame(2, $props['allResidents']['current_page']);
+                $this->assertNotNull($next);
+                $this->assertStringContainsString('page=3', $next);
+                $this->assertStringNotContainsString('all_page=', $next);
+            });
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Invalid / foreign purok identifiers
@@ -301,5 +328,59 @@ class AdminResidentPurokTabsTest extends TestCase
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->where('filters.purok_id', null));
+    }
+
+    public function test_directory_filters_profiling_status_and_assignments(): void
+    {
+        $unassigned = $this->createResident($this->barangay, $this->purok, [
+            'mobile' => '09170000051',
+        ]);
+        $unassigned->update(['civil_status' => '']);
+
+        $household = Household::query()->create([
+            'barangay_id' => $this->barangay->id,
+            'purok_id' => $this->purok->id,
+            'household_code' => 'HH-DIR-FILTER',
+        ]);
+        $family = Family::query()->create([
+            'barangay_id' => $this->barangay->id,
+            'household_id' => $household->id,
+            'family_code' => 'FAM-DIR-FILTER',
+            'family_name' => 'Directory Filter Family',
+        ]);
+        $assigned = $this->createResident($this->barangay, $this->purok, [
+            'mobile' => '09170000052',
+        ]);
+        $assigned->update([
+            'household_id' => $household->id,
+            'family_id' => $family->id,
+            'family_relationship' => 'Head',
+        ]);
+
+        $admin = $this->createStaff($this->barangay, 'admin');
+
+        $this->actingAs($admin)
+            ->get('/admin/residents?profiling_status=not_started&household_assignment=unassigned&family_assignment=unassigned', [
+                'X-Inertia-Partial-Component' => 'Admin/Residents',
+                'X-Inertia-Partial-Data' => 'allResidents,filters,profiling',
+            ])
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('filters.profiling_status', 'not_started')
+                ->where('filters.household_assignment', 'unassigned')
+                ->where('filters.family_assignment', 'unassigned')
+                ->where('profiling.summary.not_started', 1)
+                ->where('allResidents.total', 1)
+                ->where('allResidents.data.0.id', $unassigned->id));
+
+        $this->actingAs($admin)
+            ->get('/admin/residents?profiling_status=all&household_assignment=assigned&family_assignment=assigned', [
+                'X-Inertia-Partial-Component' => 'Admin/Residents',
+                'X-Inertia-Partial-Data' => 'allResidents,filters',
+            ])
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page
+                ->where('allResidents.total', 1)
+                ->where('allResidents.data.0.id', $assigned->id));
     }
 }

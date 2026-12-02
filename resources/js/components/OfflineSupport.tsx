@@ -2,12 +2,16 @@ import OfflineConnectivityIndicator from '@/components/OfflineConnectivityIndica
 import { protectSession } from '@/lib/protectedSession';
 import { router } from '@inertiajs/react';
 import type { Page } from '@inertiajs/core';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
     notifyConnectivity,
     updateConnectivity,
 } from '@/lib/offlineConnectivity';
 import { offlineSnapshot } from '@/lib/offlineSnapshot';
+import {
+    fetchOfflineSession,
+    type OfflineSessionPayload,
+} from '@/lib/offlineSession';
 import {
     UNSYNCED_STATUSES,
     offlineCertificateStore,
@@ -18,6 +22,10 @@ const PROBE_MS = 25000;
 const PROBE_RETRY_MS = 1000;
 
 type WorkerReply = { ok: boolean; savedAt?: number };
+type SessionSnapshot = {
+    payload: OfflineSessionPayload;
+    identity: 'verified' | 'anonymous';
+};
 const eligible = (page: Page) =>
     typeof page.props.offlineScope === 'string' &&
     /^(Resident|Admin|Clerk|Lupon|Pwd|Senior)\//i.test(page.component) &&
@@ -26,6 +34,7 @@ const eligible = (page: Page) =>
     );
 
 export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
+    const lastSession = useRef<SessionSnapshot | null>(null);
     useEffect(() => protectSession(initialPage), [initialPage]);
     useEffect(() => {
         const params = new URLSearchParams(location.search);
@@ -38,7 +47,10 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
         );
         params.delete('offline_uncached');
         params.delete('from');
-        const next = location.pathname + (params.toString() ? `?${params}` : '') + location.hash;
+        const next =
+            location.pathname +
+            (params.toString() ? `?${params}` : '') +
+            location.hash;
         window.history.replaceState({}, '', next);
     }, []);
     const [privatePage, setPrivatePage] = useState(eligible(initialPage));
@@ -51,7 +63,11 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
             .catch(() => 0);
         try {
             const store = await offlineCertificateStore();
-            const result = await store.sync();
+            const knownSession =
+                lastSession.current?.identity === 'verified'
+                    ? lastSession.current.payload
+                    : undefined;
+            const result = await store.sync(knownSession);
             const after = countPending(await store.list());
             updateConnectivity({ pending: after });
             if (after < before) {
@@ -114,21 +130,13 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
             clearTimeout(probeRetry);
             const controller = new AbortController();
             activeProbe = controller;
-            const abort = setTimeout(() => controller.abort(), 8000);
             let identity: 'verified' | 'anonymous' | 'unresolved' | null = null;
             try {
-                const response = await fetch('/offline/session', {
-                    credentials: 'same-origin',
-                    cache: 'no-store',
+                const session = await fetchOfflineSession({
                     signal: controller.signal,
-                    headers: { Accept: 'application/json' },
+                    requireOk: false,
                 });
-                const session = (await response.json().catch(() => null)) as {
-                    identity?: unknown;
-                    scope?: unknown;
-                } | null;
-                // Older servers return a scope without an identity field.
-                if (response.ok && session) {
+                if (session) {
                     if (
                         session.identity === 'verified' ||
                         session.identity === 'anonymous'
@@ -146,12 +154,13 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
                     ) {
                         identity = 'verified';
                     }
+                    if (identity === 'verified' || identity === 'anonymous') {
+                        lastSession.current = { payload: session, identity };
+                    }
                 }
                 identity ??= 'unresolved';
             } catch {
                 identity = null;
-            } finally {
-                clearTimeout(abort);
             }
             if (activeProbe !== controller || closed) return;
             activeProbe = undefined;
@@ -191,10 +200,17 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
                 publish();
                 return;
             }
-            // 'unresolved': Laravel is answering but cannot read account state, so the
-            // device must queue instead of submitting. One answer is enough proof.
-            probeFailures = 0;
+            // 'unresolved': Laravel is answering but cannot read account state. Require
+            // a second confirmation before disabling the whole app so a transient DB blip
+            // or a single non-critical endpoint failure does not cause recurring false
+            // "Barangay data unavailable" states.
             networkAvailable = true;
+            if (dataAvailable && ++probeFailures < 2) {
+                probeRetry = setTimeout(() => void probe(), PROBE_RETRY_MS);
+                publish();
+                return;
+            }
+            probeFailures = 0;
             dataAvailable = false;
             // Always published: a reconnect that lands on an outage has to move the copy
             // off "your internet is down" even though queueing was already blocked.
@@ -264,7 +280,8 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
                 saving ||
                 !worker ||
                 !isOnline() ||
-                !eligible(page)
+                !eligible(page) ||
+                document.visibilityState !== 'visible'
             )
                 return;
             if (
@@ -391,9 +408,11 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
                 }
             }
             if (event.data?.type === 'KB_DATA_UNAVAILABLE') {
-                networkAvailable = true;
-                dataAvailable = false;
-                publish();
+                if (navigator.onLine) {
+                    if (!activeProbe) void probe();
+                } else {
+                    connection();
+                }
             }
             if (event.data?.type === 'KB_CERT_QUEUE_CHANGED') queueChanged();
         };
@@ -463,10 +482,6 @@ export default function OfflineSupport({ initialPage }: { initialPage: Page }) {
                     worker =
                         navigator.serviceWorker.controller ||
                         registration.active;
-                    await fetch('/offline/session', {
-                        credentials: 'same-origin',
-                        cache: 'no-store',
-                    });
                     schedule();
                     void prepareQueue();
                 } catch {

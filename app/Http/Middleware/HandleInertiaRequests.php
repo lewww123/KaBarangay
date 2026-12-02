@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Models\StaffAssignment;
 use App\Support\CertificateTemplates;
+use App\Support\IncomeProfileService;
 use App\Support\OfflineDegraded;
 use App\Support\OfflineIdentity;
 use Illuminate\Database\ConnectionException;
@@ -16,6 +17,10 @@ use Symfony\Component\HttpFoundation\Response;
 
 class HandleInertiaRequests extends Middleware
 {
+    public function __construct(
+        private readonly IncomeProfileService $income,
+    ) {}
+
     /**
      * The root template that's loaded on the first page visit.
      *
@@ -56,8 +61,10 @@ class HandleInertiaRequests extends Middleware
         return [
             ...parent::share($request),
             'name' => fn () => config('app.name'),
-            'offlineScope' => fn () => OfflineIdentity::scope($request),
-            'chatbotStorageKey' => fn () => $request->session()->has('resident_id') ? 'kabarangay_assistant_state:'.hash_hmac('sha256', 'resident:'.$request->session()->get('resident_id'), (string) config('app.key')) : null,
+            'offlineScope' => fn () => $this->rememberRequestValue($request, 'inertia.offline_scope', fn () => OfflineIdentity::scope($request)),
+            'chatbotStorageKey' => fn () => $request->session()->has('resident_id')
+                ? 'kabarangay_assistant_state:'.hash_hmac('sha256', 'resident:'.$request->session()->get('resident_id'), (string) config('app.key'))
+                : null,
             'auth' => function () use ($request): array {
                 $user = $request->user();
 
@@ -90,16 +97,21 @@ class HandleInertiaRequests extends Middleware
                     }),
                 ];
             },
-            'flash' => fn () => [
+            'income' => fn () => $this->rememberRequestValue(
+                $request,
+                'inertia.income_permissions',
+                fn () => $this->income->permissions($request->user()),
+            ),
+            'flash' => fn () => $this->rememberRequestValue($request, 'inertia.flash', fn () => [
                 'success' => $request->session()->get('success'),
                 'warning' => $request->session()->get('warning'),
                 'error' => $request->session()->get('error'),
                 'info' => $request->session()->get('info'),
                 'attendance_outcome' => $request->session()->get('attendance_outcome'),
-            ],
+            ]),
             // Certificate types and whether an approved template is available.
             // Drives the "Coming Soon" state in the clerk certificate form.
-            'certificateTypes' => function () use ($request) {
+            'certificateTypes' => fn () => $this->rememberRequestValue($request, 'inertia.certificate_types', function () use ($request) {
                 if (! $request->is('clerk/certificates')) {
                     return [];
                 }
@@ -113,8 +125,21 @@ class HandleInertiaRequests extends Middleware
 
                     return [];
                 }
-            },
+            }),
         ];
+    }
+
+    /** @template T */
+    private function rememberRequestValue(Request $request, string $key, callable $resolver): mixed
+    {
+        if ($request->attributes->has($key)) {
+            return $request->attributes->get($key);
+        }
+
+        $value = $resolver();
+        $request->attributes->set($key, $value);
+
+        return $value;
     }
 
     /**
@@ -133,6 +158,16 @@ class HandleInertiaRequests extends Middleware
         $assignmentId = $request->session()->get('staff_assignment_id');
         if (! $assignmentId || $user->barangay_id === null || $user->resident_id === null) {
             return null;
+        }
+
+        $assignment = $request->attributes->get('staff.assignment');
+        if ($assignment instanceof StaffAssignment
+            && (int) $assignment->id === (int) $assignmentId
+            && $assignment->relationLoaded('barangay')) {
+            $barangay = $assignment->barangay;
+            if ($barangay && is_string($barangay->name) && $barangay->name !== '') {
+                return ['id' => (int) $barangay->id, 'name' => $barangay->name];
+            }
         }
 
         try {

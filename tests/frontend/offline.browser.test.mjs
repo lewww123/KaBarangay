@@ -177,6 +177,13 @@ const server = createServer(async (req, res) => {
         res.end('{}');
         return;
     }
+    if (url.pathname === '/test/single-degraded') {
+        res.statusCode = 503;
+        res.setHeader('X-KaBarangay-Offline', 'unavailable');
+        res.setHeader('Content-Type', 'application/json');
+        res.end('{"unavailable":true}');
+        return;
+    }
     if (
         ['/logout', '/resident/logout'].includes(url.pathname) &&
         req.method === 'POST'
@@ -349,7 +356,10 @@ try {
             await page.evaluate(() => {
                 const form = document.querySelector('form');
                 window.submitRan = false;
-                form.addEventListener('submit', () => (window.submitRan = true));
+                form.addEventListener(
+                    'submit',
+                    () => (window.submitRan = true),
+                );
                 form.requestSubmit();
                 return window.submitRan;
             }),
@@ -373,6 +383,19 @@ try {
     await page
         .getByText('Barangay data unavailable', { exact: true })
         .waitFor({ state: 'detached' });
+
+    const singleDegradedProbes = sessionProbes;
+    await page.evaluate(() => fetch('/test/single-degraded'));
+    await waitForProbe(singleDegradedProbes);
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
+    assert.equal(
+        await page
+            .getByText('Barangay data unavailable', { exact: true })
+            .count(),
+        0,
+        'One degraded endpoint must not disable the whole private app',
+    );
+
     await page.evaluate(() => fetch('/test/degrade'));
     await reconnectProbe();
     await page
@@ -469,8 +492,13 @@ try {
     assert.ok(page.url().includes('/resident/other?tab=history'));
     await page.locator('#kb-offline-notice').waitFor();
     await page.getByRole('link', { name: 'Unsaved page', exact: true }).click();
-    await page.getByText('Hindi available offline ang page na ito', { exact: false }).waitFor();
-    assert.ok(!page.url().includes('/offline.html'), 'Normal offline fallback must not navigate to standalone offline.html');
+    await page
+        .getByText('Hindi available offline ang page na ito', { exact: false })
+        .waitFor();
+    assert.ok(
+        !page.url().includes('/offline.html'),
+        'Normal offline fallback must not navigate to standalone offline.html',
+    );
     assert.equal(
         (await talk(page, { type: 'KB_LIST' })).pages.length,
         2,
@@ -566,8 +594,13 @@ try {
     }, scopeB);
     await context.setOffline(true);
     await page.goto(origin + '/resident/expired');
-    await page.getByText('Hindi available offline ang page na ito', { exact: false }).waitFor();
-    assert.ok(!page.url().includes('/offline.html'), 'Expired uncached fallback must not use standalone offline.html');
+    await page
+        .getByText('Hindi available offline ang page na ito', { exact: false })
+        .waitFor();
+    assert.ok(
+        !page.url().includes('/offline.html'),
+        'Expired uncached fallback must not use standalone offline.html',
+    );
     assert.equal(
         await page.getByText('Expired private copy', { exact: true }).count(),
         0,
@@ -608,7 +641,9 @@ try {
         .getByRole('heading', { name: 'Mag-sign in ulit sa KaBarangay' })
         .waitFor();
     assert.equal(
-        await page.getByRole('heading', { name: 'Mga page sa device na ito' }).count(),
+        await page
+            .getByRole('heading', { name: 'Mga page sa device na ito' })
+            .count(),
         0,
     );
     assert.equal((await talk(page, { type: 'KB_LIST' })).pages.length, 0);
@@ -644,12 +679,18 @@ try {
     );
     await page.evaluate(() => {
         navigator.serviceWorker.dispatchEvent(
-            new MessageEvent('message', { data: { type: 'KB_NETWORK_OFFLINE' } }),
+            new MessageEvent('message', {
+                data: { type: 'KB_NETWORK_OFFLINE' },
+            }),
         );
     });
     await (await confirmation).finished();
-    await page.getByText('Offline Mode', { exact: true }).waitFor({ state: 'hidden' });
-    await page.getByText('Barangay data unavailable', { exact: true }).waitFor({ state: 'hidden' });
+    await page
+        .getByText('Offline Mode', { exact: true })
+        .waitFor({ state: 'hidden' });
+    await page
+        .getByText('Barangay data unavailable', { exact: true })
+        .waitFor({ state: 'hidden' });
     const logoutDestination = await page.evaluate(async () => {
         const url = new URL('/resident/logout', location.origin);
         const allowed = document.dispatchEvent(

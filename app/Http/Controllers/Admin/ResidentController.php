@@ -6,11 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\StoreResidentRequest;
 use App\Http\Requests\Admin\UpdateResidentRequest;
 use App\Models\Barangay;
+use App\Models\Family;
 use App\Models\Household;
 use App\Models\Resident;
 use App\Models\ResidentNotification;
 use App\Models\ResidentQrCredential;
 use App\Support\AuditLogger;
+use App\Support\HouseholdFamilyConsistency;
+use App\Support\MembershipHistoryService;
 use App\Support\ResidentNotificationService;
 use App\Support\ResidentNumberGenerator;
 use Illuminate\Http\JsonResponse;
@@ -18,6 +21,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class ResidentController extends Controller
@@ -25,6 +29,8 @@ class ResidentController extends Controller
     public function __construct(
         private readonly ResidentNumberGenerator $residentNumbers,
         private readonly ResidentNotificationService $notifications,
+        private readonly MembershipHistoryService $memberships,
+        private readonly HouseholdFamilyConsistency $householdFamilyConsistency,
     ) {}
 
     public function store(StoreResidentRequest $request): RedirectResponse
@@ -53,6 +59,28 @@ class ResidentController extends Controller
                     ->findOrFail($validated['household_id']);
             }
 
+            $family = null;
+            if (($validated['family_id'] ?? null) !== null) {
+                if ($household === null) {
+                    throw ValidationException::withMessages([
+                        'family_id' => 'Choose a household before assigning a family.',
+                    ]);
+                }
+
+                $family = Family::query()
+                    ->whereKey($validated['family_id'])
+                    ->where('barangay_id', $barangay->id)
+                    ->whereNull('archived_at')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($family === null || (int) $family->household_id !== (int) $household->id) {
+                    throw ValidationException::withMessages([
+                        'family_id' => 'Choose a family in the selected household.',
+                    ]);
+                }
+            }
+
             $resident = Resident::query()->create([
                 'public_id' => (string) Str::uuid(),
                 'resident_registration_id' => null,
@@ -62,6 +90,8 @@ class ResidentController extends Controller
                 'household_relationship' => $household
                     ? (($validated['household_mode'] ?? null) === 'new' ? 'Head' : $validated['household_relationship'])
                     : null,
+                'family_id' => $family?->id,
+                'family_relationship' => $family ? ($validated['family_relationship'] ?? null) : null,
                 'resident_number' => $this->residentNumbers->next(
                     $barangay,
                     (int) $validated['purok_id']
@@ -76,15 +106,33 @@ class ResidentController extends Controller
                 'sex' => $validated['sex'],
                 'civil_status' => $validated['civil_status'],
                 'address_line' => $validated['address_line'],
-                'mobile' => $validated['mobile'],
+                'mobile' => $validated['mobile'] ?? null,
                 'email' => $validated['email'],
                 'email_verified_at' => null,
-                'status' => 'inactive',
+                'status' => 'active',
                 'approved_at' => null,
             ]);
 
             if ($household && ($validated['household_mode'] ?? null) === 'new') {
                 $household->update(['head_resident_id' => $resident->id]);
+            }
+
+            if ($household) {
+                $this->memberships->openHouseholdMembership(
+                    $resident,
+                    $household,
+                    $resident->household_relationship,
+                    (int) $user->id,
+                );
+            }
+
+            if ($family) {
+                $this->memberships->openFamilyMembership(
+                    $resident,
+                    $family,
+                    $resident->family_relationship,
+                    (int) $user->id,
+                );
             }
 
             ResidentQrCredential::query()->create([
@@ -179,7 +227,11 @@ class ResidentController extends Controller
         $like = '%'.$query.'%';
         $households = Household::query()
             ->where('barangay_id', $request->user()->barangay_id)
-            ->with(['head:id,first_name,middle_name,last_name,suffix', 'purok:id,name'])
+            ->with([
+                'head:id,first_name,middle_name,last_name,suffix',
+                'purok:id,name',
+                'families:id,household_id,family_code,family_name,archived_at',
+            ])
             ->withCount('members')
             ->where(function ($builder) use ($like) {
                 $builder->where('household_code', 'like', $like)
@@ -198,6 +250,14 @@ class ResidentController extends Controller
                 'head' => $household->head?->full_name ?? 'No head assigned',
                 'purok' => $household->purok?->name,
                 'members_count' => $household->members_count,
+                'families' => $household->families
+                    ->map(fn (Family $family) => [
+                        'id' => $family->id,
+                        'family_code' => $family->family_code,
+                        'family_name' => $family->family_name,
+                        'archived_at' => $family->archived_at?->format('Y-m-d'),
+                    ])
+                    ->values(),
             ]);
 
         return response()->json(['data' => $households]);
@@ -210,10 +270,23 @@ class ResidentController extends Controller
             404
         );
 
+        $barangayId = (int) $request->user()->barangay_id;
+
         $validated = $request->validate([
             'household_mode' => ['required', 'in:none,new,existing'],
             'household_id' => ['required_if:household_mode,existing', 'nullable', 'integer'],
             'household_relationship' => ['required_unless:household_mode,none', 'nullable', 'string', 'max:100'],
+            'family_membership_decision' => ['nullable', Rule::in(['remove', 'assign', 'unassigned'])],
+            'family_id' => [
+                'required_if:family_membership_decision,assign',
+                'nullable',
+                'integer',
+                Rule::exists('families', 'id')
+                    ->where(fn ($query) => $query
+                        ->where('barangay_id', $barangayId)
+                        ->whereNull('archived_at')),
+            ],
+            'family_relationship' => ['required_if:family_membership_decision,assign', 'nullable', 'string', 'max:100'],
         ]);
 
         DB::transaction(function () use ($request, $resident, $validated) {
@@ -254,6 +327,26 @@ class ResidentController extends Controller
                     ? ($validated['household_mode'] === 'new' ? 'Head' : $validated['household_relationship'])
                     : null,
             ]);
+
+            $this->householdFamilyConsistency->applyHouseholdChange(
+                $resident,
+                $household,
+                $validated['family_membership_decision'] ?? null,
+                isset($validated['family_id']) ? (int) $validated['family_id'] : null,
+                $validated['family_relationship'] ?? null,
+                (int) $request->user()->id,
+            );
+
+            if ($household) {
+                $this->memberships->openHouseholdMembership(
+                    $resident,
+                    $household,
+                    $resident->household_relationship,
+                    (int) $request->user()->id,
+                );
+            } else {
+                $this->memberships->closeHouseholdMembership($resident, (int) $request->user()->id);
+            }
         });
 
         AuditLogger::record(
@@ -364,7 +457,7 @@ class ResidentController extends Controller
      */
     private function assertContactIsUnique(int $barangayId, array $data): void
     {
-        $mobileExists = Resident::query()
+        $mobileExists = ! empty($data['mobile']) && Resident::query()
             ->where('barangay_id', $barangayId)
             ->where('mobile', $data['mobile'])
             ->exists();

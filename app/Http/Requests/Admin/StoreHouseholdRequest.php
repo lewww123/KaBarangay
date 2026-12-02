@@ -57,6 +57,16 @@ class StoreHouseholdRequest extends FormRequest
                     ->where(fn ($query) => $query->where('barangay_id', $barangayId)),
             ],
             'members.*.household_relationship' => ['required', 'string', 'max:100'],
+            'members.*.family_membership_decision' => ['nullable', Rule::in(['remove', 'assign', 'unassigned'])],
+            'members.*.family_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('families', 'id')
+                    ->where(fn ($query) => $query
+                        ->where('barangay_id', $barangayId)
+                        ->whereNull('archived_at')),
+            ],
+            'members.*.family_relationship' => ['nullable', 'string', 'max:100'],
         ];
     }
 

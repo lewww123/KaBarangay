@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Barangay;
+use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Models\Purok;
 use App\Support\CertificateTemplates;
@@ -33,6 +34,14 @@ class DelayedPsaCertificateIntegrationTest extends TestCase
 
         $this->barangay = $this->createBarangay('Barangay One', 'BRGY-ONE');
         $this->purok = $this->createPurok($this->barangay, 'Purok 1');
+
+        Certificate::create([
+            'barangay_id' => $this->barangay->id,
+            'code' => 'delayed-psa-registration',
+            'name' => DelayedPsaCertificate::TYPE,
+            'fee' => 50,
+            'is_active' => true,
+        ]);
     }
 
     public function test_delayed_psa_template_is_available_and_downloads(): void
@@ -641,9 +650,9 @@ class DelayedPsaCertificateIntegrationTest extends TestCase
         $this->requireTemplate();
         $clerk = $this->createStaff($this->barangay, 'clerk');
         foreach (['12 June 1985, City Hall & Chapel', 'Not married', 'Unknown'] as $index => $marriage) {
-            foreach (['/clerk/certificates/preview', '/clerk/generate-certificate'] as $url) {
+            foreach (['/clerk/certificates/preview', '/clerk/generate-certificate'] as $urlIndex => $url) {
                 $response = $this->actingAs($clerk)->post($url, $this->validPayload([
-                    'control_no' => 'CTRL-2026-200'.$index,
+                    'control_no' => 'CTRL-2026-'.str_pad((string) (2000 + ($index * 10) + $urlIndex), 4, '0', STR_PAD_LEFT),
                     'parents_marriage_details' => $marriage,
                     'residency_start_year' => 2001 + $index,
                 ]))->assertOk();

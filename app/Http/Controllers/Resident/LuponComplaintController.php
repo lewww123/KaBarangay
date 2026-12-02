@@ -10,6 +10,7 @@ use App\Support\AuditLogger;
 use App\Support\LuponCaseWorkflow;
 use App\Support\LuponCatalog;
 use App\Support\LuponEvidenceStore;
+use App\Support\LuponReferences;
 use App\Support\ResidentContext;
 use Carbon\Carbon;
 use Illuminate\Database\QueryException;
@@ -256,7 +257,7 @@ class LuponComplaintController extends Controller
         $attempts = 0;
 
         while ($attempts < 5) {
-            $reference = \App\Support\LuponReferences::next($prefix);
+            $reference = LuponReferences::next($prefix);
 
             try {
                 return DB::transaction(function () use ($attributes, $reference) {
@@ -271,7 +272,9 @@ class LuponComplaintController extends Controller
                 }
 
                 $existing = LuponComplaint::where('resident_id', $attributes['resident_id'])->where('submission_token', $attributes['submission_token'])->first();
-                if ($existing) { return $existing; }
+                if ($existing) {
+                    return $existing;
+                }
                 $attempts++;
             }
         }

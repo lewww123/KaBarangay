@@ -240,17 +240,27 @@
             clearTimeout(timeout);
         }
     };
+    const fetchOfflineSession = () => {
+        const root = globalThis;
+        if (root.__kbOfflineSessionPromise)
+            return root.__kbOfflineSessionPromise;
+        let request;
+        request = timedFetch('/offline/session', {
+            headers: { Accept: 'application/json' },
+        })
+            .then((response) => response.json())
+            .catch(() => null)
+            .finally(() => {
+                if (root.__kbOfflineSessionPromise === request)
+                    root.__kbOfflineSessionPromise = null;
+            });
+        root.__kbOfflineSessionPromise = request;
+        return request;
+    };
     const syncWork = async () => {
         const session = await active();
-        let server;
-        try {
-            const response = await timedFetch('/offline/session', {
-                headers: { Accept: 'application/json' },
-            });
-            server = await response.json();
-        } catch {
-            return { offline: true };
-        }
+        const server = await fetchOfflineSession();
+        if (!server) return { offline: true };
         // An unavailable database is not an account switch: retry later without touching the queue.
         if (server?.identity === 'unresolved') return { offline: true };
         if (server.scope !== session.scope || !server.csrfToken)

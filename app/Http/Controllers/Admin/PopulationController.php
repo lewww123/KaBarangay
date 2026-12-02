@@ -3,13 +3,14 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\Purok;
-use App\Models\Resident;
-use App\Models\ResidentRegistration;
+use App\Support\PopulationAnalyticsService;
+use App\Support\PopulationSnapshotService;
+use Illuminate\Database\QueryException;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 use Inertia\Response;
+use Throwable;
 
 class PopulationController extends Controller
 {
@@ -34,64 +35,90 @@ class PopulationController extends Controller
      *   distinct-but-overlapping and the overlap is surfaced explicitly.
      * - All figures are scoped to the authenticated admin's barangay.
      */
-    public function index(Request $request): Response
+    public function index(Request $request, PopulationAnalyticsService $analytics): Response
     {
-        $barangayId = (int) $request->user()->barangay_id;
-
-        $groups = null;
-        $resolveGroups = function () use ($barangayId, &$groups) {
-            $flags = Resident::query()
-                ->where('barangay_id', $barangayId)
-                ->select(['purok_id', 'status'])
-                ->withExists([
-                    'sectors as is_senior' => fn ($query) => $query->where('slug', 'senior'),
-                    'sectors as is_pwd' => fn ($query) => $query->where('slug', 'pwd'),
-                    'sectors as has_sector',
-                ]);
-
-            return $groups ??= DB::query()->fromSub($flags->toBase(), 'population')
-                ->selectRaw('purok_id, status, COUNT(*) as total,
-                    COUNT(CASE WHEN is_senior = true THEN 1 END) as seniors,
-                    COUNT(CASE WHEN is_pwd = true THEN 1 END) as pwd,
-                    COUNT(CASE WHEN is_senior = true AND is_pwd = true THEN 1 END) as overlap,
-                    COUNT(CASE WHEN has_sector = false THEN 1 END) as regular')
-                ->groupBy('purok_id', 'status')->get();
-        };
-
-        $loadStats = function () use ($resolveGroups, $barangayId): array {
-            $groups = $resolveGroups();
-            $active = $groups->where('status', 'active');
-            $pipeline = ResidentRegistration::query()->where('barangay_id', $barangayId)
-                ->selectRaw('status, COUNT(*) as total')->groupBy('status')->pluck('total', 'status');
-
-            return [
-                'totalResidents' => (int) $active->sum('total'),
-                'seniorCitizens' => (int) $active->sum('seniors'),
-                'pwdMembers' => (int) $active->sum('pwd'),
-                'seniorAndPwd' => (int) $active->sum('overlap'),
-                'regularResidents' => (int) $active->sum('regular'),
-                'inactiveResidents' => (int) $groups->where('status', '!=', 'active')->sum('total'),
-                'pendingRegistrations' => (int) ($pipeline['pending'] ?? 0) + (int) ($pipeline['needs_correction'] ?? 0),
-                'rejectedRegistrations' => (int) ($pipeline['rejected'] ?? 0),
-            ];
-        };
-
-        $loadPuroks = function () use ($barangayId, $resolveGroups): array {
-            $counts = $resolveGroups()->where('status', 'active')->keyBy('purok_id');
-            $options = $this->rememberReference("population:puroks:{$barangayId}", 300,
-                fn () => Purok::query()->where('barangay_id', $barangayId)->orderBy('sort_order')->orderBy('name')->get(['id', 'name'])->toArray());
-
-            return array_map(fn (array $purok) => [
-                ...$purok,
-                'total' => (int) ($counts[$purok['id']]->total ?? 0),
-                'seniors' => (int) ($counts[$purok['id']]->seniors ?? 0),
-                'pwd' => (int) ($counts[$purok['id']]->pwd ?? 0),
-            ], $options);
-        };
+        $user = $request->user();
+        $barangayId = (int) $user->barangay_id;
+        $filters = $analytics->normalizeFilters($request->only(['purok_id', 'sex', 'age_group', 'sector']));
+        $trendView = (string) $request->query('trend_view', 'monthly');
 
         return Inertia::render('Admin/Population', [
-            'stats' => $this->deferProp($loadStats),
-            'puroks' => $this->deferProp($loadPuroks),
+            'filters' => $filters,
+            'filter_options' => $analytics->filterOptionsForBarangay($barangayId),
+            'demographics_categories' => $analytics->demographicsCategories(),
+            'stats' => $this->deferProp(fn (): array => $analytics->summary($user, $filters)),
+            'puroks' => $this->deferProp(fn (): array => $analytics->purokRows($user, $filters)),
+            'analytics' => $this->deferProp(function () use ($analytics, $user, $filters, $trendView): array {
+                try {
+                    return $analytics->analytics($user, $filters, $trendView);
+                } catch (Throwable $exception) {
+                    report($exception);
+
+                    return ['error' => $this->analyticsFailure($exception)];
+                }
+            }),
         ]);
+    }
+
+    private function analyticsFailure(Throwable $exception): array
+    {
+        $sqlState = $exception instanceof QueryException && isset($exception->errorInfo[0])
+            ? (string) $exception->errorInfo[0]
+            : null;
+        $detail = str_contains($exception->getMessage(), 'population_snapshots')
+            ? 'Required table population_snapshots is missing; apply the pending population snapshot migration.'
+            : 'The analytics query could not be completed.';
+
+        return [
+            'message' => 'Population analytics could not be loaded.',
+            'detail' => $sqlState !== null ? 'SQLSTATE '.$sqlState.': '.$detail : $detail,
+            'sqlstate' => $sqlState,
+            'exception' => class_basename($exception),
+            'retryable' => true,
+        ];
+    }
+
+    public function trends(
+        Request $request,
+        PopulationAnalyticsService $analytics,
+        PopulationSnapshotService $snapshots,
+    ): JsonResponse {
+        $user = $request->user();
+        $filters = $analytics->normalizeFilters($request->only(['purok_id', 'sex', 'age_group', 'sector']));
+        $view = (string) $request->query('trend_view', 'monthly');
+
+        try {
+            $series = $snapshots->series($user, $filters, $view);
+        } catch (Throwable $exception) {
+            report($exception);
+
+            return response()->json([
+                'available' => false,
+                'view' => $view === 'yearly' ? 'yearly' : 'monthly',
+                'message' => 'Historical population trends could not be loaded.',
+                'started_at' => null,
+                'series' => [],
+            ], 500)->header('Cache-Control', 'private, no-store, max-age=0');
+        }
+
+        return response()->json($series)->header('Cache-Control', 'private, no-store, max-age=0');
+    }
+
+    public function drilldown(Request $request, PopulationAnalyticsService $analytics): JsonResponse
+    {
+        $filters = $analytics->normalizeFilters($request->only(['purok_id', 'sex', 'age_group', 'sector']));
+        $metric = trim((string) $request->query('metric', 'total'));
+        $rows = $analytics->drilldown(
+            $request->user(),
+            $filters,
+            $metric,
+            (int) $request->query('page', 1),
+            (string) $request->query('q', ''),
+            (int) $request->query('per_page', 25),
+            (string) $request->query('record_type', 'resident'),
+        );
+
+        return response()->json($rows)
+            ->header('Cache-Control', 'private, no-store, max-age=0');
     }
 }

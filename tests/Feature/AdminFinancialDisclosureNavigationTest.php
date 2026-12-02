@@ -39,9 +39,16 @@ class AdminFinancialDisclosureNavigationTest extends TestCase
             'financial-disclosure-collection',
             'financial-disclosure-disbursement',
             'financial-disclosure-status-reports',
+            'DeskNavLink',
+            'Wallet',
+            'HandCoins',
+            'Banknote',
+            'BarChart3',
         ] as $needle) {
             $this->assertStringContainsString($needle, $source);
         }
+
+        $this->assertStringNotContainsString('DeskSubNavLink', $source);
     }
 
     #[DataProvider('pageFiles')]
@@ -56,8 +63,9 @@ class AdminFinancialDisclosureNavigationTest extends TestCase
             'allocation' => [
                 'Admin/FinancialDisclosure/Allocation',
                 [
-                    'Allocation — Budget Management',
-                    'Database-backed records',
+                    'Allocation',
+                    'Manage annual budgets and fund allocations.',
+                    'Annual Budget Not Yet Set',
                     'Allocation records',
                     'Sources of Funds',
                     'Mandatory Funds',
@@ -68,36 +76,44 @@ class AdminFinancialDisclosureNavigationTest extends TestCase
             'collection' => [
                 'Admin/FinancialDisclosure/Collection',
                 [
-                    'Collection — Incoming Payments',
-                    'Pending certificate payments',
-                    'Collection records',
-                    'Status presentation',
-                    'Waived collections',
-                    'Encode collection',
+                    'Collection',
+                    'Manage and monitor all barangay income.',
+                    'All Collections',
+                    'Certificate Revenue',
+                    'Income Sources',
+                    'Analytics',
+                    'Pending Certificate Payments',
+                    'New Collection',
                 ],
             ],
             'disbursement' => [
                 'Admin/FinancialDisclosure/Disbursement',
                 [
-                    'Disbursement — Outgoing Funds',
+                    'title="Disbursement"',
+                    'Manage barangay expenses and payments.',
+                    'New Disbursement',
+                    'Overview',
                     'Disbursement records',
-                    'Status workflow',
-                    'Allocation balance',
-                    'Responsible personnel',
-                    'Create disbursement',
+                    'By Project',
+                    'Transaction History',
+                    'Analytics',
+                    'Filters',
+                    'Supporting documents',
                 ],
             ],
             'status and reports' => [
                 'Admin/FinancialDisclosure/StatusAndReports',
                 [
-                    'Status & Reports — Financial Disclosure',
-                    'Report filters',
-                    'Allocation vs. actual per PPA',
-                    'Financial audit history',
-                    'Project status',
-                    'BFDP compliance checklist',
-                    'Disclosure period publication',
-                    'Supplementary financial documents',
+                    'title="Status & Reports"',
+                    'Monitor barangay finances and manage financial reports.',
+                    'Overview',
+                    'Budget Status',
+                    'Mandatory Funds',
+                    'Financial Reports',
+                    'Disclosure',
+                    'Activity History',
+                    'Annual Budget',
+                    'Unallocated Budget',
                 ],
             ],
         ];

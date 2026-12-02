@@ -389,7 +389,7 @@ export default function Login() {
                     Create Resident Account
                 </Link>
 
-                <div className="mt-5 grid gap-3 short:mt-4 shorter:mt-2 shorter:gap-2 tiny:mt-1 tiny:gap-1.5">
+                <div className="mt-5 short:mt-4 shorter:mt-2 tiny:mt-1">
                     <div className="flex items-start gap-3 rounded-xl border border-dashed border-line bg-surface/60 p-4 short:p-3 shorter:p-2.5 tiny:p-2">
                         <Info className="mt-0.5 size-4 shrink-0 text-brand" />
                         <div>
@@ -402,28 +402,6 @@ export default function Login() {
                                 in.
                             </p>
                         </div>
-                    </div>
-
-                    <div className="rounded-xl border border-line-soft bg-surface p-4 short:p-3 shorter:p-2.5 tiny:p-2">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
-                            Demo — sign in as
-                        </p>
-                        <dl className="mt-2.5 grid gap-1.5 text-sm short:mt-2 shorter:mt-1">
-                            <div className="flex items-center justify-between gap-3">
-                                <dt className="text-ink-muted">Resident ID</dt>
-                                <dd className="font-mono tnum text-ink-strong">
-                                    {selectedBarangay
-                                        ? selectedBarangay.code + '-ADM-001'
-                                        : 'BSJ-ADM-001'}
-                                </dd>
-                            </div>
-                            <div className="flex items-center justify-between gap-3">
-                                <dt className="text-ink-muted">Password</dt>
-                                <dd className="font-mono text-ink-strong">
-                                    Admin@12345
-                                </dd>
-                            </div>
-                        </dl>
                     </div>
                 </div>
             </div>

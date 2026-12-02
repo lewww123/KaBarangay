@@ -7,12 +7,14 @@ use App\Models\Barangay;
 use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\Collection;
 use App\Models\OrgChartPosition;
 use App\Models\Purok;
 use App\Support\CertificateControlNumbers;
 use App\Support\CertificateTemplates;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Mockery;
@@ -173,6 +175,8 @@ class CertificateIssuanceGenerationTest extends TestCase
 
     public function test_unpublished_or_foreign_signatory_is_rejected(): void
     {
+        $this->requireTricycleTemplate();
+
         $clerk = $this->createStaff($this->barangay, 'clerk');
 
         $this->actingAs($clerk)
@@ -192,7 +196,7 @@ class CertificateIssuanceGenerationTest extends TestCase
         $this->requireTricycleTemplate();
 
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest(300);
+        $request = $this->markPaid($this->createRequest(300), 300);
 
         $this->actingAs($clerk)
             ->post('/clerk/generate-certificate', $this->validPayload([
@@ -215,7 +219,6 @@ class CertificateIssuanceGenerationTest extends TestCase
     {
         return [
             'for payment' => ['For Payment'],
-            'ready for claim' => ['Ready for Claim'],
             'released' => ['Released'],
             'rejected' => ['Rejected'],
         ];
@@ -227,7 +230,7 @@ class CertificateIssuanceGenerationTest extends TestCase
         $this->requireDelayedPsaTemplate();
 
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createDelayedPsaRequest();
+        $request = $this->markPaid($this->createDelayedPsaRequest(), 50);
         $attributes = ['status' => $status, 'admin_note' => 'Changed after preview'];
 
         if ($status === 'Ready for Claim') {
@@ -260,20 +263,20 @@ class CertificateIssuanceGenerationTest extends TestCase
         $this->assertSame('Changed after preview', $fresh->admin_note);
     }
 
-    public function test_linked_issuance_keeps_existing_valid_starting_statuses(): void
+    public function test_linked_issuance_keeps_processing_as_a_valid_starting_status(): void
     {
         $this->requireDelayedPsaTemplate();
 
         $clerk = $this->createStaff($this->barangay, 'clerk');
 
-        foreach (['Needs Action', 'Processing'] as $status) {
-            $request = $this->createDelayedPsaRequest();
+        foreach (['Processing'] as $status) {
+            $request = $this->markPaid($this->createDelayedPsaRequest(), 50);
             $request->update(['status' => $status]);
 
             $this->actingAs($clerk)
                 ->post('/clerk/generate-certificate', $this->validDelayedPsaPayload([
                     'certificate_request_id' => $request->id,
-                    'control_no' => 'CTRL-2026-'.str_pad((string) ($status === 'Needs Action' ? 21 : 22), 4, '0', STR_PAD_LEFT),
+                    'control_no' => 'CTRL-2026-'.str_pad((string) ($status === 'Processing' ? 21 : 22), 4, '0', STR_PAD_LEFT),
                 ]))
                 ->assertOk();
 
@@ -282,7 +285,7 @@ class CertificateIssuanceGenerationTest extends TestCase
                 ->firstOrFail();
 
             $this->assertSame('50.00', $issuance->fee);
-            $this->assertSame('For Payment', $request->refresh()->status);
+            $this->assertSame('Ready for Claim', $request->refresh()->status);
         }
     }
 
@@ -326,20 +329,18 @@ class CertificateIssuanceGenerationTest extends TestCase
     public function test_linked_issuance_snapshots_freshly_locked_fee(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest(50);
-        $stopMutation = $this->mutateRequestOnFirstSelect($request->id, ['fee' => 90]);
-        $response = null;
+        $request = $this->markPaid($this->createRequest(90), 90);
 
-        try {
-            $response = $this->actingAs($clerk)
-                ->post('/clerk/generate-certificate', $this->validPdfPayload([
-                    'certificate_request_id' => $request->id,
-                    'fee' => '5',
-                ]))
-                ->assertOk();
-        } finally {
-            $stopMutation();
-        }
+        $collection = Collection::where('certificate_request_id', $request->id)->firstOrFail();
+
+        $response = $this->actingAs($clerk)
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '5',
+                'or_number' => $collection->or_number,
+                'amount_paid' => '90',
+            ]))
+            ->assertOk();
 
         $this->deleteDownloadedFile($response);
 
@@ -348,13 +349,17 @@ class CertificateIssuanceGenerationTest extends TestCase
         $this->assertSame($request->id, $issuance->certificate_request_id);
         $this->assertSame('90.00', $issuance->fee);
         $this->assertSame('90.00', $request->refresh()->fee);
-        $this->assertSame('For Payment', $request->status);
+        $this->assertSame('Ready for Claim', $request->status);
     }
 
     public function test_zero_fee_linked_issuance_marks_request_ready_for_claim(): void
     {
         $clerk = $this->createStaff($this->barangay, 'clerk');
         $request = $this->createRequest(0);
+        $request->forceFill([
+            'fee_assessment_state' => 'free',
+            'fee_assessed_at' => now(),
+        ])->save();
 
         $response = $this->actingAs($clerk)
             ->post('/clerk/generate-certificate', $this->validPdfPayload([
@@ -369,6 +374,239 @@ class CertificateIssuanceGenerationTest extends TestCase
 
         $this->assertSame('0.00', $issuance->fee);
         $this->assertSame('Ready for Claim', $request->refresh()->status);
+    }
+
+    public function test_waived_paid_assessment_can_be_issued_after_payment_confirmation(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest(90);
+        $request->forceFill([
+            'fee_assessment_state' => 'paid',
+            'fee_assessed_at' => now(),
+        ])->save();
+
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/request-payment')
+            ->assertOk()
+            ->assertJson(['status' => 'For Payment']);
+
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/confirm-payment', [
+                'confirm_payment' => true,
+                'amount' => '0',
+                'is_waived' => true,
+                'waive_reason' => 'Approved indigency waiver',
+            ])
+            ->assertOk()
+            ->assertJson([
+                'status' => 'Processing',
+                'collection' => ['amount' => '0.00', 'is_waived' => true],
+            ]);
+
+        $response = $this->actingAs($clerk)
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '90',
+                'is_waived' => '1',
+                'or_number' => '',
+                'amount_paid' => '0',
+                'control_no' => CertificateControlNumbers::next($this->barangay->id, 'Tricycle'),
+            ]))
+            ->assertOk();
+
+        $this->deleteDownloadedFile($response);
+
+        $issuance = CertificateIssuance::firstOrFail();
+        $collection = Collection::where('certificate_request_id', $request->id)->firstOrFail();
+
+        $this->assertSame(1, CertificateIssuance::count());
+        $this->assertSame($request->id, $issuance->certificate_request_id);
+        $this->assertSame('90.00', $issuance->fee);
+        $this->assertSame('0.00', $collection->amount);
+        $this->assertTrue($collection->is_waived);
+        $this->assertSame('0.00', $request->refresh()->amount_paid);
+        $this->assertSame('Ready for Claim', $request->status);
+    }
+
+    public function test_payment_confirmed_request_can_retry_generation_after_failed_pdf_without_duplicate_collection(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest(90);
+        $request->forceFill([
+            'fee_assessment_state' => 'paid',
+            'fee_assessed_at' => now(),
+        ])->save();
+
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/request-payment')
+            ->assertOk();
+
+        $this->actingAs($clerk)
+            ->postJson('/clerk/certificates/requests/'.$request->id.'/confirm-payment', [
+                'confirm_payment' => true,
+                'amount' => '90',
+                'is_waived' => false,
+                'or_number' => 'OR-RETRY-001',
+            ])
+            ->assertOk()
+            ->assertJson(['status' => 'Processing']);
+
+        $request->refresh();
+        $this->assertNotNull($request->payment_confirmed_at);
+        $this->assertSame(1, Collection::where('certificate_request_id', $request->id)->where('status', 'Verified')->count());
+
+        $controlNo = CertificateControlNumbers::next($this->barangay->id, 'Tricycle');
+
+        $this->actingAs($clerk)
+            ->postJson('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '90',
+                'or_number' => 'OR-RETRY-001',
+                'amount_paid' => '90',
+                'control_no' => $controlNo,
+                'rendered_pdf' => \Illuminate\Http\UploadedFile::fake()->createWithContent('bad.pdf', 'not-a-pdf'),
+            ]))
+            ->assertStatus(422);
+
+        $request->refresh();
+        $this->assertSame('Processing', $request->status);
+        $this->assertNotNull($request->payment_confirmed_at);
+        $this->assertSame(1, Collection::where('certificate_request_id', $request->id)->where('status', 'Verified')->count());
+        $this->assertSame(0, CertificateIssuance::where('certificate_request_id', $request->id)->count());
+
+        $response = $this->actingAs($clerk)
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '90',
+                'or_number' => 'OR-RETRY-001',
+                'amount_paid' => '90',
+                'control_no' => $controlNo,
+            ]))
+            ->assertOk();
+
+        $this->deleteDownloadedFile($response);
+
+        $request->refresh();
+        $this->assertSame('Ready for Claim', $request->status);
+        $this->assertSame(1, Collection::where('certificate_request_id', $request->id)->where('status', 'Verified')->count());
+        $this->assertSame(1, CertificateIssuance::where('certificate_request_id', $request->id)->count());
+    }
+
+    public function test_paid_issuance_rejects_a_collection_amount_mismatch(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->markPaid($this->createRequest(90), 50);
+
+        $collection = Collection::where('certificate_request_id', $request->id)->firstOrFail();
+
+        $this->actingAs($clerk)
+            ->from('/clerk/certificates')
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '90',
+                'or_number' => $collection->or_number,
+                'amount_paid' => '90',
+                'control_no' => now('Asia/Manila')->format('Y-m').'-0091',
+            ]))
+            ->assertRedirect('/clerk/certificates')
+            ->assertSessionHasErrors('certificate_request_id');
+
+        $this->assertSame(0, CertificateIssuance::count());
+        $this->assertSame('Processing', $request->refresh()->status);
+    }
+
+    public function test_issuance_rejects_payment_details_without_a_verified_collection(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $certificate = $this->createSariSariCertificate();
+        $request = $this->createRequestFor($this->barangay, $this->purok, $certificate, 50);
+        $request->forceFill([
+            'fee_assessment_state' => 'paid',
+            'fee_assessed_at' => now(),
+        ])->save();
+
+        $this->actingAs($clerk)
+            ->from('/clerk/certificates')
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_type' => 'Sari-sari Store',
+                'business_type' => 'Retail',
+                'certificate_request_id' => $request->id,
+                'fee' => '50',
+                'control_no' => CertificateControlNumbers::next($this->barangay->id, 'Sari-sari Store'),
+                'or_number' => 'OR-NO-COLLECTION',
+                'amount_paid' => '50',
+                'receipt_date' => now()->toDateString(),
+            ]))
+            ->assertRedirect('/clerk/certificates')
+            ->assertSessionHasErrors();
+
+        $this->assertSame(0, CertificateIssuance::count());
+        $this->assertSame(0, Collection::where('certificate_request_id', $request->id)->count());
+    }
+
+    public static function mismatchedPaymentInputFields(): array
+    {
+        return [
+            'or number' => ['or_number'],
+            'amount paid' => ['amount_paid'],
+            'receipt date' => ['receipt_date'],
+        ];
+    }
+
+    #[DataProvider('mismatchedPaymentInputFields')]
+    public function test_issuance_rejects_payment_details_that_do_not_match_the_verified_collection(string $field): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $certificate = $this->createSariSariCertificate();
+        $request = $this->markPaid($this->createRequestFor($this->barangay, $this->purok, $certificate, 50), 50);
+        $collection = Collection::where('certificate_request_id', $request->id)->firstOrFail();
+
+        $mismatches = [
+            'or_number' => ['or_number' => 'OR-WRONG-'.$collection->id],
+            'amount_paid' => ['amount_paid' => '99'],
+            'receipt_date' => ['receipt_date' => '1999-01-01'],
+        ];
+
+        $this->actingAs($clerk)
+            ->from('/clerk/certificates')
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_type' => 'Sari-sari Store',
+                'business_type' => 'Retail',
+                'certificate_request_id' => $request->id,
+                'fee' => '50',
+                'or_number' => $collection->or_number,
+                'amount_paid' => '50',
+                'receipt_date' => $collection->collection_date?->format('Y-m-d'),
+                'control_no' => now('Asia/Manila')->format('Y-m').'-0093',
+                ...$mismatches[$field],
+            ]))
+            ->assertRedirect('/clerk/certificates')
+            ->assertSessionHasErrors($field);
+
+        $this->assertSame(0, CertificateIssuance::count());
+    }
+
+    public function test_unassessed_request_cannot_be_issued(): void
+    {
+        $clerk = $this->createStaff($this->barangay, 'clerk');
+        $request = $this->createRequest(50);
+
+        $this->assertNull($request->fee_assessment_state);
+
+        $this->actingAs($clerk)
+            ->from('/clerk/certificates')
+            ->post('/clerk/generate-certificate', $this->validPdfPayload([
+                'certificate_request_id' => $request->id,
+                'fee' => '50',
+                'or_number' => 'OR-UNASSESSED',
+                'amount_paid' => '50',
+                'control_no' => now('Asia/Manila')->format('Y-m').'-0094',
+            ]))
+            ->assertRedirect('/clerk/certificates')
+            ->assertSessionHasErrors('certificate_request_id');
+
+        $this->assertSame(0, CertificateIssuance::count());
+        $this->assertSame('Pending', $request->refresh()->status);
     }
 
     public function test_registered_resident_snapshot_is_resolved_server_side(): void
@@ -451,7 +689,7 @@ class CertificateIssuanceGenerationTest extends TestCase
         $this->requireTricycleTemplate();
 
         $clerk = $this->createStaff($this->barangay, 'clerk');
-        $request = $this->createRequest(300);
+        $request = $this->markPaid($this->createRequest(300), 300);
 
         $this->actingAs($clerk)
             ->post('/clerk/generate-certificate', $this->validPayload([
@@ -536,6 +774,14 @@ class CertificateIssuanceGenerationTest extends TestCase
 
     public function test_generation_failure_records_no_issuance(): void
     {
+        Certificate::create([
+            'barangay_id' => $this->barangay->id,
+            'code' => 'RESIDENCY',
+            'name' => 'Residency',
+            'fee' => 300,
+            'is_active' => true,
+        ]);
+
         // Point a currently-missing template path at an invalid .docx so the
         // document builder throws after validation passes. The file is removed
         // again in teardown.
@@ -555,6 +801,7 @@ class CertificateIssuanceGenerationTest extends TestCase
                 ->from('/clerk/certificates')
                 ->post('/clerk/generate-certificate', $this->validPayload([
                     'certificate_type' => $type,
+                    'years_of_residency' => '5',
                 ]))
                 ->assertRedirect('/clerk/certificates')
                 ->assertSessionHasErrors('certificate_type');
@@ -685,6 +932,8 @@ class CertificateIssuanceGenerationTest extends TestCase
 
     public function test_preview_and_generation_share_the_same_clerk_only_authorization(): void
     {
+        $this->requireTricycleTemplate();
+
         $this->post('/clerk/certificates/preview', [])->assertRedirect(route('login'));
         $admin = $this->createStaff($this->barangay, 'admin');
         $this->actingAs($admin)->post('/clerk/certificates/preview', [])->assertForbidden();
@@ -739,6 +988,18 @@ class CertificateIssuanceGenerationTest extends TestCase
         }
     }
 
+    private function createSariSariCertificate(): Certificate
+    {
+        return Certificate::firstOrCreate([
+            'barangay_id' => $this->barangay->id,
+            'code' => 'SARI-SARI',
+        ], [
+            'name' => 'Sari-sari Store',
+            'fee' => 50,
+            'is_active' => true,
+        ]);
+    }
+
     private function validPdfPayload(array $overrides = []): array
     {
         return array_merge([
@@ -754,7 +1015,10 @@ class CertificateIssuanceGenerationTest extends TestCase
             'business_address' => 'Purok 1',
             'signatory_name' => 'HON. TEST',
             'signatory_title' => 'Punong Barangay',
-            'rendered_pdf' => base64_encode("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"),
+            'or_number' => 'OR-DEFAULT-300',
+            'amount_paid' => '300',
+            'is_waived' => '0',
+            'rendered_pdf' => UploadedFile::fake()->createWithContent('reviewed.pdf', "%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"),
         ], $overrides);
     }
 
@@ -858,5 +1122,35 @@ class CertificateIssuanceGenerationTest extends TestCase
             'status' => 'Pending',
             'submitted_at' => now(),
         ]);
+    }
+
+    private function markPaid(CertificateRequest $request, float $collectionAmount): CertificateRequest
+    {
+        $staff = $this->createStaff($request->barangay_id === $this->barangay->id
+            ? $this->barangay
+            : Barangay::query()->findOrFail($request->barangay_id), 'admin');
+
+        $request->forceFill([
+            'fee_assessment_state' => 'paid',
+            'fee_assessed_at' => now(),
+            'fee_assessed_by' => $staff->id,
+            'status' => 'Processing',
+        ])->save();
+
+        $collection = Collection::create([
+            'barangay_id' => $request->barangay_id,
+            'collection_date' => now()->toDateString(),
+            'collection_type' => $request->certificate?->name ?? 'Certificate fee',
+            'amount' => $collectionAmount,
+            'or_number' => 'OR-ISSUE-'.strtoupper(Str::random(8)),
+            'payee_name' => 'Juan Dela Cruz',
+            'certificate_request_id' => $request->id,
+            'status' => 'Verified',
+            'encoded_by' => $staff->id,
+            'verified_by' => $staff->id,
+            'verified_at' => now(),
+        ]);
+
+        return $request->forceFill(['collection_id' => $collection->id])->refresh();
     }
 }

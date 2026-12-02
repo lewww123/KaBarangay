@@ -182,6 +182,7 @@ function LuponNav({
                 {casesOpen && !collapsed && (
                     <div
                         id="lupon-cases-subnav"
+                        aria-current={casesActive ? 'page' : undefined}
                         className="mt-1 space-y-1 lg:ml-3"
                     >
                         {caseNavigation.map((item) => (

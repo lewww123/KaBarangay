@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\RequestResidentRegistrationCorrectionRequest;
+use App\Models\Family;
 use App\Models\Household;
 use App\Models\Purok;
 use App\Models\RegistrationDocument;
@@ -15,6 +16,10 @@ use App\Models\ResidentRegistration;
 use App\Models\ResidentRegistrationCorrectionCycle;
 use App\Models\User;
 use App\Support\AuditLogger;
+use App\Support\CommunityProfileStatistics;
+use App\Support\ProfilingAvailability;
+use App\Support\RecordVerificationAccess;
+use App\Support\RecordVerificationService;
 use App\Support\ResidentRegistrationCorrectionPolicy;
 use App\Support\ResidentRegistrationDecisionNotificationService;
 use App\Support\ResidentRegistrationQrMatcher;
@@ -45,19 +50,29 @@ class ResidentRegistrationController extends Controller
         'inactive',
     ];
 
+    private const LEGACY_PAGE_PARAM_BY_TAB = [
+        'all' => 'all_page',
+        'added_by_admin' => 'added_page',
+        'households' => 'household_page',
+        'families' => null,
+        'pending' => 'pending_page',
+        'needs_correction' => 'needs_correction_page',
+        'rejected' => 'rejected_page',
+    ];
+
     public function pendingAccounts(Request $request): JsonResponse
     {
         $barangayId = (int) $request->user()->barangay_id;
         $puroks = Purok::query()->where('barangay_id', $barangayId)
             ->get(['id', 'name'])->keyBy('id');
         $purokId = $this->resolvePurokFilter($request, $puroks->keys()->map(fn ($id) => (int) $id)->all());
-        $search = trim((string) $request->query('registration_search', ''));
+        $search = trim((string) ($request->query('search', $request->query('registration_search', ''))));
         $totalPending = ResidentRegistration::query()->where('barangay_id', $barangayId)
             ->where('status', 'pending')->count();
         $total = $this->registrationQuery($barangayId, $purokId, $search)->where('status', 'pending')->count();
-        $page = max(1, min((int) $request->query('pending_page', 1), max(1, (int) ceil($total / 15))));
-        $request->query->set('pending_page', $page);
-        $pending = $this->registrationList($barangayId, $purokId, $search, 'pending', 'pending_page', $total, $puroks);
+        $page = max(1, min((int) ($request->query('page', $request->query('pending_page', 1))), max(1, (int) ceil($total / 15))));
+        $request->query->set('page', $page);
+        $pending = $this->registrationList($barangayId, $purokId, $search, 'pending', 'page', $total, $puroks);
         // Links must navigate the admin page, not this JSON endpoint.
         $pending->withPath(route('admin.residents'));
 
@@ -121,11 +136,21 @@ class ResidentRegistrationController extends Controller
         |--------------------------------------------------------------------------
         */
 
+        $unifiedSearch = trim((string) $request->query('search', ''));
         $residentSearch = trim(
-            (string) $request->query('resident_search', '')
+            (string) $request->query('resident_search', $unifiedSearch)
         );
-        $registrationSearch = trim((string) $request->query('registration_search', ''));
+        $registrationSearch = trim((string) $request->query('registration_search', $unifiedSearch));
         $activeTab = $this->resolveResidentsTab($request);
+        $legacyPageParam = self::LEGACY_PAGE_PARAM_BY_TAB[$activeTab] ?? null;
+
+        if (
+            ! $request->query->has('page')
+            && $legacyPageParam !== null
+            && $request->query->has($legacyPageParam)
+        ) {
+            $request->query->set('page', $request->query($legacyPageParam));
+        }
 
         $resolved = [];
         $remember = function (string $key, \Closure $callback) use (&$resolved): mixed {
@@ -134,6 +159,67 @@ class ResidentRegistrationController extends Controller
             }
 
             return $resolved[$key];
+        };
+
+        $profilingAvailable = app(ProfilingAvailability::class)->isReady();
+
+        $directoryFilters = [
+            'profiling_status' => $profilingAvailable
+                ? $this->resolveDirectoryFilter(
+                    $request,
+                    'profiling_status',
+                    ['all', 'complete', 'incomplete', 'not_started'],
+                )
+                : 'all',
+            'household_assignment' => $this->resolveDirectoryFilter(
+                $request,
+                'household_assignment',
+                ['all', 'assigned', 'unassigned'],
+            ),
+            'family_assignment' => $this->resolveDirectoryFilter(
+                $request,
+                'family_assignment',
+                ['all', 'assigned', 'unassigned'],
+            ),
+        ];
+
+        $resolveProfilingFields = function () use (
+            $remember,
+            $profilingAvailable,
+            $user,
+        ): array {
+            if (! $profilingAvailable) {
+                return [];
+            }
+
+            return $remember(
+                'profiling:resident-fields',
+                fn () => app(CommunityProfileStatistics::class)
+                    ->eligibleResidentFields($user),
+            );
+        };
+
+        $profilingFields = $directoryFilters['profiling_status'] === 'all'
+            ? []
+            : $resolveProfilingFields();
+
+        $resolveProfilingSummary = function () use (
+            $remember,
+            $profilingAvailable,
+            $resolveProfilingFields,
+            $user,
+        ): array {
+            return $remember(
+                'profiling:directory-summary',
+                fn () => $profilingAvailable
+                    ? app(CommunityProfileStatistics::class)
+                        ->directoryProfilingSummary(
+                            (int) $user->barangay_id,
+                            $user,
+                            $resolveProfilingFields(),
+                        )
+                    : ['complete' => 0, 'incomplete' => 0, 'not_started' => 0],
+            );
         };
 
         $coreStats = null;
@@ -147,6 +233,8 @@ class ResidentRegistrationController extends Controller
             $selectedPurokId,
             $residentSearch,
             $registrationSearch,
+            $directoryFilters,
+            $profilingFields,
         ): array {
             if ($coreStats !== null) {
                 return $coreStats;
@@ -162,6 +250,8 @@ class ResidentRegistrationController extends Controller
                 $registrationSearch,
                 true,
                 $includeTabCounts,
+                $directoryFilters,
+                $profilingFields,
             );
 
             $coreStats = $this->coreStatsPayload($row);
@@ -181,6 +271,8 @@ class ResidentRegistrationController extends Controller
             $residentSearch,
             $registrationSearch,
             $resolveCoreStats,
+            $directoryFilters,
+            $profilingFields,
         ): array {
             if ($tabCounts !== null) {
                 return $tabCounts;
@@ -204,6 +296,8 @@ class ResidentRegistrationController extends Controller
                 $registrationSearch,
                 false,
                 true,
+                $directoryFilters,
+                $profilingFields,
             );
 
             return $tabCounts = $this->tabCountsPayload($row);
@@ -217,6 +311,8 @@ class ResidentRegistrationController extends Controller
             $residentSearch,
             $registrationSearch,
             $resolveTabCounts,
+            $directoryFilters,
+            $profilingFields,
         ): int {
             if ($tabCounts !== null) {
                 return (int) ($tabCounts[$prop] ?? 0);
@@ -235,6 +331,8 @@ class ResidentRegistrationController extends Controller
                     $selectedPurokId,
                     $residentSearch,
                     $registrationSearch,
+                    $directoryFilters,
+                    $profilingFields,
                 );
             }
 
@@ -249,6 +347,18 @@ class ResidentRegistrationController extends Controller
             return $remember(
                 'puroks',
                 fn () => $this->purokSummaries($purokModels, (int) $user->barangay_id),
+            );
+        };
+
+        $resolveCommunityStats = function () use (
+            $remember,
+            $user,
+        ): array {
+            $barangayId = (int) $user->barangay_id;
+
+            return $remember(
+                'community_profile_'.$barangayId,
+                fn () => app(CommunityProfileStatistics::class)->forBarangay($barangayId),
             );
         };
 
@@ -270,6 +380,8 @@ class ResidentRegistrationController extends Controller
             $selectedPurokId,
             $residentSearch,
             &$purokMap,
+            $directoryFilters,
+            $profilingFields,
         ) {
             return $remember('allResidents', fn () => $this->allResidents(
                 (int) $user->barangay_id,
@@ -277,6 +389,8 @@ class ResidentRegistrationController extends Controller
                 $residentSearch,
                 $resolveTabCount('allResidents'),
                 $purokMap,
+                $directoryFilters,
+                $profilingFields,
             ));
         };
 
@@ -287,15 +401,19 @@ class ResidentRegistrationController extends Controller
             $selectedPurokId,
             $residentSearch,
             &$purokMap,
+            $directoryFilters,
+            $profilingFields,
         ) {
             return $remember('addedByAdmin', fn () => $this->residentList(
                 (int) $user->barangay_id,
                 $selectedPurokId,
                 $residentSearch,
                 'admin',
-                'added_page',
+                'page',
                 $resolveTabCount('addedByAdmin'),
                 $purokMap,
+                $directoryFilters,
+                $profilingFields,
             ));
         };
 
@@ -312,7 +430,7 @@ class ResidentRegistrationController extends Controller
                 $selectedPurokId,
                 $registrationSearch,
                 'pending',
-                'pending_page',
+                'page',
                 $resolveTabCount('pendingRegistrations'),
                 $purokMap,
             ));
@@ -331,7 +449,7 @@ class ResidentRegistrationController extends Controller
                 $selectedPurokId,
                 $registrationSearch,
                 'needs_correction',
-                'needs_correction_page',
+                'page',
                 $resolveTabCount('needsCorrectionRegistrations'),
                 $purokMap,
             ));
@@ -350,7 +468,7 @@ class ResidentRegistrationController extends Controller
                 $selectedPurokId,
                 $registrationSearch,
                 'rejected',
-                'rejected_page',
+                'page',
                 $resolveTabCount('rejectedRegistrations'),
                 $purokMap,
             ));
@@ -358,11 +476,11 @@ class ResidentRegistrationController extends Controller
 
         /*
         |--------------------------------------------------------------------------
-        | All Residents (verified records with linked online accounts)
+        | All Residents (active canonical residents)
         |--------------------------------------------------------------------------
         |
-        | The directory intentionally excludes unverified records, applicants,
-        | and official Residents without an online account.
+        | The directory includes every active official Resident, whether or not
+        | an online account exists. Registration applications stay in review.
         |
         */
 
@@ -409,14 +527,23 @@ class ResidentRegistrationController extends Controller
 
         $props = [
             'filters' => [
+                'search' => $unifiedSearch,
                 'resident_search' => $residentSearch,
                 'registration_search' => $registrationSearch,
                 'purok_id' => $selectedPurokId,
                 'tab' => $activeTab,
+                'profiling_status' => $directoryFilters['profiling_status'],
+                'household_assignment' => $directoryFilters['household_assignment'],
+                'family_assignment' => $directoryFilters['family_assignment'],
             ],
             'stats' => $this->deferProp($resolveStats),
+            'communityStats' => $this->deferProp($resolveCommunityStats),
             'puroks' => $this->deferProp($resolvePuroks),
             'tabCounts' => $this->deferProp($resolveTabCountsProp),
+            'profiling' => [
+                'available' => $profilingAvailable,
+                'summary' => $resolveProfilingSummary(),
+            ],
         ];
 
         foreach ($tabDatasets as $tab => [$prop, $resolver]) {
@@ -439,12 +566,16 @@ class ResidentRegistrationController extends Controller
             'needs_correction',
             'rejected',
             'households',
+            'families',
         ], true) ? $tab : 'all';
     }
 
     /**
      * Resolve the resident statistics in one query. Core totals are the three
      * summary-card counters; tab totals are the filtered paginator counts.
+     *
+     * @param  array<string, string>  $directoryFilters
+     * @param  array<int, array<string, mixed>>  $profilingFields
      */
     private function residentStatsRow(
         int $barangayId,
@@ -453,18 +584,39 @@ class ResidentRegistrationController extends Controller
         string $registrationSearch,
         bool $includeCore,
         bool $includeTabCounts,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): object {
         $query = DB::query();
 
         if ($includeCore) {
+            $officialPopulation = Resident::query()
+                ->where('barangay_id', $barangayId)
+                ->officialPopulation();
+
             $query
+                ->selectSub(
+                    (clone $officialPopulation)->selectRaw('COUNT(*)')->toBase(),
+                    'total_residents',
+                )
+                ->selectSub(
+                    (clone $officialPopulation)->selectRaw('COUNT(*)')->toBase(),
+                    'active_residents',
+                )
                 ->selectSub(
                     Resident::query()
                         ->where('barangay_id', $barangayId)
                         ->approvedAccount()
                         ->selectRaw('COUNT(*)')
                         ->toBase(),
-                    'total_residents',
+                    'verified_accounts',
+                )
+                ->selectSub(
+                    Resident::query()
+                        ->where('barangay_id', $barangayId)
+                        ->selectRaw('COUNT(*)')
+                        ->toBase(),
+                    'official_records',
                 )
                 ->selectSub(
                     Household::query()
@@ -490,6 +642,8 @@ class ResidentRegistrationController extends Controller
                         $barangayId,
                         $purokId,
                         $residentSearch,
+                        $directoryFilters,
+                        $profilingFields,
                     )->reorder()->select(DB::raw('COUNT(*)'))->toBase(),
                     'all_residents',
                 )
@@ -507,6 +661,8 @@ class ResidentRegistrationController extends Controller
                         $purokId,
                         $residentSearch,
                         'admin',
+                        $directoryFilters,
+                        $profilingFields,
                     )->reorder()->select(DB::raw('COUNT(*)'))->toBase(),
                     'added_by_admin',
                 )
@@ -540,15 +696,15 @@ class ResidentRegistrationController extends Controller
     }
 
     /**
-     * @return array{totalResidents: int, activeResidents: int, pendingRegistrations: int, totalHouseholds: int}
+     * @return array{totalResidents: int, activeResidents: int, verifiedAccounts: int, officialRecords: int, pendingRegistrations: int, totalHouseholds: int}
      */
     private function coreStatsPayload(object $row): array
     {
-        $totalResidents = (int) ($row->total_residents ?? 0);
-
         return [
-            'totalResidents' => $totalResidents,
-            'activeResidents' => $totalResidents,
+            'totalResidents' => (int) ($row->total_residents ?? 0),
+            'activeResidents' => (int) ($row->active_residents ?? 0),
+            'verifiedAccounts' => (int) ($row->verified_accounts ?? 0),
+            'officialRecords' => (int) ($row->official_records ?? 0),
             'pendingRegistrations' => (int) ($row->pending_registrations ?? 0),
             'totalHouseholds' => (int) ($row->total_households ?? 0),
         ];
@@ -569,18 +725,26 @@ class ResidentRegistrationController extends Controller
         ];
     }
 
+    /**
+     * @param  array<string, string>  $directoryFilters
+     * @param  array<int, array<string, mixed>>  $profilingFields
+     */
     private function countResidentTab(
         string $prop,
         int $barangayId,
         ?int $purokId,
         string $residentSearch,
         string $registrationSearch,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): int {
         return match ($prop) {
             'allResidents' => $this->allResidentsQuery(
                 $barangayId,
                 $purokId,
                 $residentSearch,
+                $directoryFilters,
+                $profilingFields,
             )->reorder()->count(),
             'households' => $this->householdQuery(
                 $barangayId,
@@ -592,6 +756,8 @@ class ResidentRegistrationController extends Controller
                 $purokId,
                 $residentSearch,
                 'admin',
+                $directoryFilters,
+                $profilingFields,
             )->reorder()->count(),
             'pendingRegistrations' => $this->registrationQuery(
                 $barangayId,
@@ -626,7 +792,7 @@ class ResidentRegistrationController extends Controller
             ->pluck('aggregate', 'purok_id');
         $residentCounts = Resident::query()
             ->where('barangay_id', $barangayId)
-            ->approvedAccount()
+            ->officialPopulation()
             ->selectRaw('purok_id, COUNT(*) as aggregate')
             ->groupBy('purok_id')
             ->pluck('aggregate', 'purok_id');
@@ -667,6 +833,15 @@ class ResidentRegistrationController extends Controller
             'account:id,resident_id,is_active',
             'household.head:id,first_name,middle_name,last_name,suffix',
             'household.members:id,household_id,first_name,middle_name,last_name,suffix,household_relationship',
+            'family:id,household_id,family_code,family_name,head_resident_id,archived_at',
+            'familyMemberships' => fn ($query) => $query
+                ->with('family:id,family_code,family_name')
+                ->orderByDesc('started_at')
+                ->limit(10),
+            'householdMemberships' => fn ($query) => $query
+                ->with('household:id,household_code')
+                ->orderByDesc('started_at')
+                ->limit(10),
         ]);
         // Load active staff assignments with related barangay name
         $resident->load(['staffAssignments' => function ($q) {
@@ -679,6 +854,22 @@ class ResidentRegistrationController extends Controller
                 ->first()
                 ?->latestDecisionNotification
             : null;
+
+        $recordVerificationService = app(RecordVerificationService::class);
+        $hasVerifiedDerogatory = config('record_verification.enabled')
+            && $request->user() !== null
+            && RecordVerificationAccess::can($request->user(), 'view', $request)
+            && $recordVerificationService
+                ->reportQuery($request->user(), ['resident_id' => $resident->id, 'report_type' => 'verified_derogatory'])
+                ->where('verification_status', 'verified_derogatory_finding')
+                ->exists();
+        $hasLuponCaseForReview = config('record_verification.enabled')
+            && $request->user() !== null
+            && RecordVerificationAccess::can($request->user(), 'view', $request)
+            && $recordVerificationService
+                ->reportQuery($request->user(), ['resident_id' => $resident->id, 'report_type' => 'verified_derogatory'])
+                ->whereIn('verification_status', ['for_review', 'under_verification'])
+                ->exists();
 
         return response()->json([
             'type' => 'resident',
@@ -717,6 +908,33 @@ class ResidentRegistrationController extends Controller
                         'relationship' => $member->household_relationship,
                     ])->values(),
                 ],
+                'family' => $resident->family === null ? null : [
+                    'id' => $resident->family->id,
+                    'family_code' => $resident->family->family_code,
+                    'family_name' => $resident->family->family_name,
+                    'archived_at' => $resident->family->archived_at?->format('Y-m-d'),
+                ],
+                'family_history' => $resident->familyMemberships
+                    ->map(fn ($membership) => [
+                        'id' => $membership->id,
+                        'family_id' => $membership->family_id,
+                        'family_code' => $membership->family?->family_code,
+                        'family_name' => $membership->family?->family_name,
+                        'relationship' => $membership->relationship,
+                        'started_at' => $membership->started_at?->toISOString(),
+                        'ended_at' => $membership->ended_at?->toISOString(),
+                    ])
+                    ->values(),
+                'household_history' => $resident->householdMemberships
+                    ->map(fn ($membership) => [
+                        'id' => $membership->id,
+                        'household_id' => $membership->household_id,
+                        'household_code' => $membership->household?->household_code,
+                        'relationship' => $membership->relationship,
+                        'started_at' => $membership->started_at?->toISOString(),
+                        'ended_at' => $membership->ended_at?->toISOString(),
+                    ])
+                    ->values(),
                 'decision_notification' => $decisionNotification === null ? null : [
                     'id' => $decisionNotification->id,
                     'status' => $decisionNotification->status,
@@ -739,6 +957,8 @@ class ResidentRegistrationController extends Controller
                         'position' => $assignment->position,
                     ])
                     ->values(),
+                'has_verified_derogatory_record' => $hasVerifiedDerogatory,
+                'has_lupon_case_for_review' => $hasLuponCaseForReview,
             ],
         ])->header('Cache-Control', 'private, no-store, max-age=0');
     }
@@ -1827,6 +2047,59 @@ class ResidentRegistrationController extends Controller
         return in_array($purokId, $purokIds, true) ? $purokId : null;
     }
 
+    /**
+     * @param  array<int, string>  $allowed
+     */
+    private function resolveDirectoryFilter(
+        Request $request,
+        string $key,
+        array $allowed,
+    ): string {
+        $value = $request->query($key);
+
+        return is_string($value) && in_array($value, $allowed, true)
+            ? $value
+            : 'all';
+    }
+
+    /**
+     * @param  array<string, string>  $filters
+     * @param  array<int, array<string, mixed>>  $profilingFields
+     */
+    private function applyDirectoryFilters(
+        Builder $query,
+        int $barangayId,
+        array $filters,
+        array $profilingFields,
+    ): Builder {
+        $householdAssignment = $filters['household_assignment'] ?? 'all';
+        $familyAssignment = $filters['family_assignment'] ?? 'all';
+        $profilingStatus = $filters['profiling_status'] ?? 'all';
+
+        if ($householdAssignment === 'assigned') {
+            $query->whereNotNull('household_id');
+        } elseif ($householdAssignment === 'unassigned') {
+            $query->whereNull('household_id');
+        }
+
+        if ($familyAssignment === 'assigned') {
+            $query->whereNotNull('family_id');
+        } elseif ($familyAssignment === 'unassigned') {
+            $query->whereNull('family_id');
+        }
+
+        if ($profilingStatus !== 'all') {
+            app(CommunityProfileStatistics::class)->applyProfilingStatus(
+                $query,
+                $profilingStatus,
+                $barangayId,
+                $profilingFields,
+            );
+        }
+
+        return $query;
+    }
+
     /*
     |--------------------------------------------------------------------------
     | QR Credential Uniqueness
@@ -2044,9 +2317,11 @@ class ResidentRegistrationController extends Controller
         int $barangayId,
         ?int $purokId,
         string $search,
-        ?string $source
+        ?string $source,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): Builder {
-        return Resident::query()
+        $query = Resident::query()
             ->with('sectors:id,name,slug')
             ->withExists([
                 'account as account_exists',
@@ -2071,7 +2346,14 @@ class ResidentRegistrationController extends Controller
                         ->orWhere('email', 'like', $like)
                         ->orWhereHas('purok', fn ($query) => $query->where('name', 'like', $like));
                 });
-            })
+            });
+
+        return $this->applyDirectoryFilters(
+            $query,
+            $barangayId,
+            $directoryFilters,
+            $profilingFields,
+        )
             ->orderBy('last_name')
             ->orderBy('first_name')
             ->orderBy('id');
@@ -2089,9 +2371,18 @@ class ResidentRegistrationController extends Controller
         ?string $source,
         string $pageName,
         int $total,
-        Collection &$puroks
+        Collection &$puroks,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): LengthAwarePaginator {
-        $paginator = $this->residentListQuery($barangayId, $purokId, $search, $source)
+        $paginator = $this->residentListQuery(
+            $barangayId,
+            $purokId,
+            $search,
+            $source,
+            $directoryFilters,
+            $profilingFields,
+        )
             ->paginate(15, ['*'], $pageName, null, $total)
             ->withQueryString();
 
@@ -2123,25 +2414,30 @@ class ResidentRegistrationController extends Controller
     }
 
     /**
-     * Query for all Residents: an active canonical Resident with an active
-     * account and an approved registration association. Email
-     * verification is not qualification evidence.
+     * Query for all Residents: every active canonical Resident regardless of
+     * account or registration linkage.
      */
     private function allResidentsQuery(
         int $barangayId,
         ?int $purokId,
-        string $search
+        string $search,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): Builder {
-        return Resident::query()
+        $query = Resident::query()
             ->with('sectors:id,name,slug')
+            ->with('household:id,household_code')
+            ->with('family:id,family_code,family_name')
             ->withExists([
+                'account as account_exists',
+                'account as account_active' => fn ($query) => $query->where('is_active', true),
                 'qrCredential as qr_credential_exists',
                 'qrCredential as qr_credential_active' => fn ($query) => $query
                     ->where('is_active', true)
                     ->whereNull('revoked_at'),
             ])
             ->where('barangay_id', $barangayId)
-            ->approvedAccount()
+            ->officialPopulation()
             ->when($purokId !== null, fn ($query) => $query->where('purok_id', $purokId))
             ->when($search !== '', function ($query) use ($search) {
                 $like = '%'.$search.'%';
@@ -2152,7 +2448,14 @@ class ResidentRegistrationController extends Controller
                         ->orWhere('middle_name', 'like', $like)
                         ->orWhere('last_name', 'like', $like);
                 });
-            })
+            });
+
+        return $this->applyDirectoryFilters(
+            $query,
+            $barangayId,
+            $directoryFilters,
+            $profilingFields,
+        )
             ->orderBy('last_name')
             ->orderBy('first_name')
             ->orderBy('id');
@@ -2167,10 +2470,18 @@ class ResidentRegistrationController extends Controller
         ?int $purokId,
         string $search,
         int $total,
-        Collection &$puroks
+        Collection &$puroks,
+        array $directoryFilters = [],
+        array $profilingFields = [],
     ): LengthAwarePaginator {
-        $paginator = $this->allResidentsQuery($barangayId, $purokId, $search)
-            ->paginate(15, ['*'], 'all_page', null, $total)
+        $paginator = $this->allResidentsQuery(
+            $barangayId,
+            $purokId,
+            $search,
+            $directoryFilters,
+            $profilingFields,
+        )
+            ->paginate(15, ['*'], 'page', null, $total)
             ->withQueryString();
 
         $this->hydratePuroks($paginator->getCollection(), $puroks);
@@ -2182,6 +2493,10 @@ class ResidentRegistrationController extends Controller
             'fullName' => $resident->full_name,
             'sex' => $resident->sex,
             'purok' => $resident->purok?->name ?? '—',
+            'householdId' => $resident->household_id,
+            'householdCode' => $resident->household?->household_code ?? null,
+            'familyId' => $resident->family_id,
+            'familyCode' => $resident->family?->family_code ?? null,
             'sectors' => $resident->sectors
                 ->map(fn ($sector) => [
                     'id' => $sector->id,
@@ -2190,7 +2505,7 @@ class ResidentRegistrationController extends Controller
                 ])
                 ->values(),
             'status' => $resident->status,
-            'accountActive' => true,
+            'accountActive' => (bool) $resident->account_active,
             'qrStatus' => $this->resolveQrStatus(
                 (bool) $resident->qr_credential_exists,
                 (bool) $resident->qr_credential_active,
@@ -2223,17 +2538,31 @@ class ResidentRegistrationController extends Controller
         ?int $total = null,
     ): LengthAwarePaginator {
         return $this->householdQuery($barangayId, $purokId, $search)
-            ->with(['purok:id,name', 'head:id,first_name,middle_name,last_name,suffix'])
+            ->with([
+                'purok:id,name',
+                'head:id,first_name,middle_name,last_name,suffix',
+                'families:id,household_id,family_code,family_name,archived_at',
+            ])
             ->withCount('members')
+            ->withCount('families')
             ->orderBy('household_code')
-            ->paginate(15, ['*'], 'household_page', null, $total)
+            ->paginate(15, ['*'], 'page', null, $total)
             ->withQueryString()
             ->through(fn (Household $household) => [
                 'id' => $household->id,
                 'code' => $household->household_code,
                 'head' => $household->head?->full_name ?? 'No head assigned',
-                'purok' => $household->purok?->name ?? '—',
+                'purok' => $household->purok?->name ?? 'Unassigned',
                 'members_count' => $household->members_count,
+                'families_count' => $household->families_count,
+                'families' => $household->families
+                    ->map(fn (Family $family) => [
+                        'id' => $family->id,
+                        'family_code' => $family->family_code,
+                        'family_name' => $family->family_name,
+                        'archived_at' => $family->archived_at?->format('Y-m-d'),
+                    ])
+                    ->values(),
             ]);
     }
 

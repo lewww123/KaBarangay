@@ -9,7 +9,7 @@ const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 
 // Display explicit date parts and preserve the YYYY-MM-DD storage format.
 export default function BirthdateInput({ value, onChange, required, className }: Props) {
-    const [year = '', month = '', day = ''] = value.split('-');
+    const [year = '', month = '', day = ''] = (value ?? '').split('-');
     const daysInMonth = month ? new Date(Number(year) || 2000, Number(month), 0).getDate() : 31;
     const update = (part: 'year' | 'month' | 'day', next: string) => {
         const parts = { year, month, day, [part]: next };

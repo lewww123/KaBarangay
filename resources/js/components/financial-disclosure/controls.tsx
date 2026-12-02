@@ -113,6 +113,7 @@ export function FinancialModal({
 
 type FinancialActionButtonProps = {
     type?: 'button' | 'submit' | 'reset';
+    form?: string;
     onClick?: () => void;
     disabled?: boolean;
     children: ReactNode;
@@ -121,6 +122,7 @@ type FinancialActionButtonProps = {
 
 export function FinancialActionButton({
     type = 'button',
+    form,
     onClick,
     disabled = false,
     children,
@@ -129,6 +131,7 @@ export function FinancialActionButton({
     return (
         <button
             type={type}
+            form={form}
             onClick={onClick}
             disabled={disabled}
             className={cn(

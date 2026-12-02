@@ -109,81 +109,79 @@ function DashboardContent({
                     </p>
                 </section>
 
-                <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
-                    <div className="space-y-5">
-                        {/* QUICK SERVICES */}
-                        <section
-                            aria-labelledby="quick-services-heading"
-                            className="space-y-3"
-                        >
-                    <h2 id="quick-services-heading" className="sr-only">
-                        Quick Services
-                    </h2>
-
-                    <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                        <QuickServiceCard
-                            href="/resident/certificates"
-                            icon={<CertificateIcon />}
-                            title="Request Certificate"
-                            description="Request barangay documents and track your request."
-                        />
-
-                        <QuickServiceCard
-                            href="/resident/lupon"
-                            icon={<ComplaintIcon />}
-                            title="File a Complaint"
-                            description="Submit a concern or view your Lupon case."
-                        />
-                    </div>
-                </section>
-
-                {/* LATEST ANNOUNCEMENT (REAL DATA FROM BACKEND) */}
-                <section
-                    aria-labelledby="latest-announcement-heading"
-                    className="space-y-2"
-                >
-                    <div className="flex items-center justify-between gap-4">
-                        <h2
-                            id="latest-announcement-heading"
-                            className="text-sm font-semibold text-ink-strong"
-                        >
-                            Latest Announcement
+                <div className="space-y-5">
+                    {/* QUICK SERVICES */}
+                    <section
+                        aria-labelledby="quick-services-heading"
+                        className="space-y-3"
+                    >
+                        <h2 id="quick-services-heading" className="sr-only">
+                            Quick Services
                         </h2>
 
-                        <Link
-                            href="/resident/announcements"
-                            className="shrink-0 text-xs font-semibold text-brand hover:underline"
-                        >
-                            View All
-                        </Link>
-                    </div>
+                        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                            <QuickServiceCard
+                                href="/resident/certificates"
+                                icon={<CertificateIcon />}
+                                title="Request Certificate"
+                                description="Request barangay documents and track your request."
+                            />
 
-                    {latestAnnouncement ? (
-                        <Link
-                            href="/resident/announcements"
-                            className="flex min-h-[68px] items-center gap-3 rounded-xl border border-line-soft bg-surface p-4 shadow-card transition-colors hover:border-brand"
-                        >
-                            <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-soft text-brand">
-                                <AnnouncementIcon />
-                            </span>
-
-                            <span className="min-w-0">
-                                <span className="block truncate text-sm font-semibold text-ink-strong">
-                                    {latestAnnouncement.title}
-                                </span>
-
-                                <span className="mt-0.5 block text-xs text-ink-muted">
-                                    {latestAnnouncement.created_at}
-                                </span>
-                            </span>
-                        </Link>
-                    ) : (
-                        <div className="flex min-h-[68px] items-center justify-center rounded-xl border border-line-soft bg-surface p-4 text-sm text-ink-muted shadow-card">
-                            No active announcements at this time.
+                            <QuickServiceCard
+                                href="/resident/lupon"
+                                icon={<ComplaintIcon />}
+                                title="File a Complaint"
+                                description="Submit a concern or view your Lupon case."
+                            />
                         </div>
-                    )}
-                </section>
-                    </div>
+                    </section>
+
+                    {/* LATEST ANNOUNCEMENT (REAL DATA FROM BACKEND) */}
+                    <section
+                        aria-labelledby="latest-announcement-heading"
+                        className="space-y-2"
+                    >
+                        <div className="flex items-center justify-between gap-4">
+                            <h2
+                                id="latest-announcement-heading"
+                                className="text-sm font-semibold text-ink-strong"
+                            >
+                                Latest Announcement
+                            </h2>
+
+                            <Link
+                                href="/resident/announcements"
+                                className="shrink-0 text-xs font-semibold text-brand hover:underline"
+                            >
+                                View All
+                            </Link>
+                        </div>
+
+                        {latestAnnouncement ? (
+                            <Link
+                                href="/resident/announcements"
+                                className="flex min-h-[68px] items-center gap-3 rounded-xl border border-line-soft bg-surface p-4 shadow-card transition-colors hover:border-brand"
+                            >
+                                <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-soft text-brand">
+                                    <AnnouncementIcon />
+                                </span>
+
+                                <span className="min-w-0">
+                                    <span className="block truncate text-sm font-semibold text-ink-strong">
+                                        {latestAnnouncement.title}
+                                    </span>
+
+                                    <span className="mt-0.5 block text-xs text-ink-muted">
+                                        {latestAnnouncement.created_at}
+                                    </span>
+                                </span>
+                            </Link>
+                        ) : (
+                            <div className="flex min-h-[68px] items-center justify-center rounded-xl border border-line-soft bg-surface p-4 text-sm text-ink-muted shadow-card">
+                                No active announcements at this time.
+                            </div>
+                        )}
+                    </section>
 
                     {/* BARANGAY ASSISTANCE */}
                     <section
@@ -199,89 +197,89 @@ function DashboardContent({
                             </h2>
 
                             <p className="mt-1 text-xs leading-relaxed text-ink-muted">
-                            For concerns that need help from the barangay or
-                            Barangay Tanod.
+                                For concerns that need help from the barangay or
+                                Barangay Tanod.
+                            </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <button
+                                type="button"
+                                onClick={() => setActiveModal('tanod')}
+                                className="group w-full overflow-hidden rounded-xl border border-line-soft bg-surface text-left transition-colors hover:border-brand focus:ring-2 focus:ring-brand/25 focus:outline-none"
+                            >
+                                <div className="flex min-h-[96px] items-start gap-3 p-4">
+                                    <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand">
+                                        <ShieldIcon />
+                                    </span>
+
+                                    <span className="min-w-0 flex-1">
+                                        <span className="inline-flex rounded-full bg-brand-soft px-2 py-0.5 text-[10px] font-semibold tracking-wider text-brand uppercase">
+                                            Non-emergency
+                                        </span>
+
+                                        <span className="mt-1.5 block text-sm font-semibold text-ink-strong">
+                                            Tanod Assistance
+                                        </span>
+
+                                        <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
+                                            For disturbances, suspicious activity,
+                                            neighborhood concerns, or barangay help.
+                                        </span>
+                                    </span>
+
+                                    <span className="hidden shrink-0 text-ink-faint sm:block">
+                                        <ChevronRightIcon />
+                                    </span>
+                                </div>
+
+                                <div className="border-t border-line-soft bg-canvas px-4 py-2 text-[11px] font-medium text-ink-muted">
+                                    Barangay Tanod contacts available inside
+                                </div>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={() => setActiveModal('emergency')}
+                                className="group w-full overflow-hidden rounded-xl border border-red-200 bg-surface text-left transition-colors hover:border-red-300 focus:ring-2 focus:ring-red-300 focus:outline-none"
+                            >
+                                <div className="flex min-h-[96px] items-start gap-3 p-4">
+                                    <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-red-100 text-red-700">
+                                        <EmergencyIcon />
+                                    </span>
+
+                                    <span className="min-w-0 flex-1">
+                                        <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-red-700 uppercase">
+                                            Urgent
+                                        </span>
+
+                                        <span className="mt-1.5 block text-sm font-semibold text-red-700">
+                                            Emergency Help
+                                        </span>
+
+                                        <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
+                                            Quickly find ambulance, police, fire,
+                                            hospital, and disaster hotlines.
+                                        </span>
+                                    </span>
+
+                                    <span className="hidden shrink-0 text-red-600 sm:block">
+                                        <ChevronRightIcon />
+                                    </span>
+                                </div>
+
+                                <div className="border-t border-red-100 bg-red-50 px-4 py-2 text-[11px] font-medium text-red-700">
+                                    Verified emergency service contacts available
+                                    inside
+                                </div>
+                            </button>
+                        </div>
+
+                        <p className="mt-3 text-[11px] leading-relaxed text-ink-faint">
+                            For life-threatening emergencies, contact the
+                            appropriate emergency service directly.
                         </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3">
-                        <button
-                            type="button"
-                            onClick={() => setActiveModal('tanod')}
-                            className="group w-full overflow-hidden rounded-xl border border-line-soft bg-surface text-left transition-colors hover:border-brand focus:ring-2 focus:ring-brand/25 focus:outline-none"
-                        >
-                            <div className="flex min-h-[96px] items-start gap-3 p-4">
-                                <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand">
-                                    <ShieldIcon />
-                                </span>
-
-                                <span className="min-w-0 flex-1">
-                                    <span className="inline-flex rounded-full bg-brand-soft px-2 py-0.5 text-[10px] font-semibold tracking-wider text-brand uppercase">
-                                        Non-emergency
-                                    </span>
-
-                                    <span className="mt-1.5 block text-sm font-semibold text-ink-strong">
-                                        Tanod Assistance
-                                    </span>
-
-                                    <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
-                                        For disturbances, suspicious activity,
-                                        neighborhood concerns, or barangay help.
-                                    </span>
-                                </span>
-
-                                <span className="hidden shrink-0 text-ink-faint sm:block">
-                                    <ChevronRightIcon />
-                                </span>
-                            </div>
-
-                            <div className="border-t border-line-soft bg-canvas px-4 py-2 text-[11px] font-medium text-ink-muted">
-                                Barangay Tanod contacts available inside
-                            </div>
-                        </button>
-
-                        <button
-                            type="button"
-                            onClick={() => setActiveModal('emergency')}
-                            className="group w-full overflow-hidden rounded-xl border border-red-200 bg-surface text-left transition-colors hover:border-red-300 focus:ring-2 focus:ring-red-300 focus:outline-none"
-                        >
-                            <div className="flex min-h-[96px] items-start gap-3 p-4">
-                                <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-red-100 text-red-700">
-                                    <EmergencyIcon />
-                                </span>
-
-                                <span className="min-w-0 flex-1">
-                                    <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-red-700 uppercase">
-                                        Urgent
-                                    </span>
-
-                                    <span className="mt-1.5 block text-sm font-semibold text-red-700">
-                                        Emergency Help
-                                    </span>
-
-                                    <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
-                                        Quickly find ambulance, police, fire,
-                                        hospital, and disaster hotlines.
-                                    </span>
-                                </span>
-
-                                <span className="hidden shrink-0 text-red-600 sm:block">
-                                    <ChevronRightIcon />
-                                </span>
-                            </div>
-
-                            <div className="border-t border-red-100 bg-red-50 px-4 py-2 text-[11px] font-medium text-red-700">
-                                Verified emergency service contacts available
-                                inside
-                            </div>
-                        </button>
-                    </div>
-
-                    <p className="mt-3 text-[11px] leading-relaxed text-ink-faint">
-                        For life-threatening emergencies, contact the
-                        appropriate emergency service directly.
-                    </p>
-                </section>
+                    </section>
                 </div>
 
                 {/* MODALS */}

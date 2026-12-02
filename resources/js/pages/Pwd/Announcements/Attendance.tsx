@@ -383,7 +383,7 @@ function PwdAttendanceSheet({
                         }
 
                         setQrInput('');
-                        router.reload({ only: ['attendances'] });
+                        router.visit(window.location.href, { only: ['attendances'], preserveState: true, preserveScroll: true, replace: true });
                     },
                     onError: (errors) => {
                         if (outcomeSettled) return;
@@ -504,7 +504,7 @@ function PwdAttendanceSheet({
 
                         setManualResidentId('');
                         setScanEvent((event) => event + 1);
-                        router.reload({ only: ['attendances'] });
+                        router.visit(window.location.href, { only: ['attendances'], preserveState: true, preserveScroll: true, replace: true });
                     },
                     onError: (errors) => {
                         if (outcomeSettled) return;

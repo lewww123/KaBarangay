@@ -3,6 +3,10 @@
 namespace App\Support;
 
 use App\Models\CertificateRequest;
+use App\Models\CertificateRequestStatusHistory;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -14,38 +18,50 @@ use Illuminate\Validation\ValidationException;
 final class CertificateRequestWorkflow
 {
     /**
-     * Canonical certificate request statuses used by the resident tracker.
+     * Canonical certificate request statuses. All certificate workflows, reports,
+     * and portals must use only these 7 statuses.
      */
     private const STATUSES = [
         'Pending',
-        'Needs Action',
-        'For Payment',
         'Processing',
+        'For Payment',
         'Ready for Claim',
         'Released',
         'Rejected',
+        'Cancelled',
     ];
 
     /**
-     * Allowed status transitions for a certificate request.
+     * No Derogatory uses the same 7 official statuses. Confidential Lupon/record
+     * verification is enforced by controller guards, not by extra persisted statuses.
      *
-     * Derived from the resident tracker sequence:
-     * Submitted (Pending) -> [For Payment] -> Processing -> Ready for Claim
-     * -> Released, with "Needs Action" available as a correction detour and
-     * "Rejected" as a terminal outcome. Released and Rejected are terminal.
-     * Re-applying the current status is allowed so the note can be updated
-     * without moving the request.
+     * @var array<string, array<int, string>>
+     */
+    private const NO_DEROGATORY_TRANSITIONS = [
+        'Pending' => ['Processing', 'For Payment', 'Rejected', 'Cancelled'],
+        'Processing' => ['For Payment', 'Ready for Claim', 'Rejected'],
+        'For Payment' => ['Processing', 'Rejected'],
+        'Ready for Claim' => ['Released', 'Rejected'],
+        'Released' => [],
+        'Rejected' => [],
+        'Cancelled' => [],
+    ];
+
+    /**
+     * Allowed status transitions for standard certificate requests.
+     * Paid: Pending -> Processing -> For Payment -> Ready for Claim -> Released.
+     * Free/waived: For Payment is bypassed.
      *
      * @var array<string, array<int, string>>
      */
     private const TRANSITIONS = [
-        'Pending' => ['Needs Action', 'For Payment', 'Processing', 'Ready for Claim', 'Rejected'],
-        'Needs Action' => ['For Payment', 'Processing', 'Ready for Claim', 'Rejected'],
-        'For Payment' => ['Needs Action', 'Ready for Claim', 'Rejected'],
-        'Processing' => ['For Payment', 'Needs Action', 'Ready for Claim', 'Rejected'],
-        'Ready for Claim' => ['Needs Action', 'Released', 'Rejected'],
+        'Pending' => ['Processing', 'For Payment', 'Ready for Claim', 'Rejected', 'Cancelled'],
+        'Processing' => ['For Payment', 'Ready for Claim', 'Rejected'],
+        'For Payment' => ['Processing', 'Ready for Claim', 'Rejected'],
+        'Ready for Claim' => ['Released', 'Rejected'],
         'Released' => [],
         'Rejected' => [],
+        'Cancelled' => [],
     ];
 
     /**
@@ -54,6 +70,7 @@ final class CertificateRequestWorkflow
     private const TERMINAL_STATUSES = [
         'Released',
         'Rejected',
+        'Cancelled',
     ];
 
     /**
@@ -64,14 +81,42 @@ final class CertificateRequestWorkflow
         'Ready for Claim' => 'ready_for_claim_at',
         'Released' => 'released_at',
         'Rejected' => 'rejected_at',
+        'Cancelled' => 'cancelled_at',
     ];
 
     /**
      * @return array<int, string>
      */
-    public static function statuses(): array
+    public static function statuses(?string $certificateType = null): array
     {
         return self::STATUSES;
+    }
+
+    public static function effectiveFeeAssessmentState(CertificateRequest $certificateRequest): ?string
+    {
+        $state = $certificateRequest->fee_assessment_state;
+        if ($state === 'paid' || $state === 'free') {
+            return $state;
+        }
+
+        $fee = $certificateRequest->fee === null ? null : round((float) $certificateRequest->fee, 2);
+        $hasPayment = $certificateRequest->collection_id !== null
+            || $certificateRequest->or_number !== null
+            || $certificateRequest->amount_paid !== null
+            || $certificateRequest->payment_confirmed_at !== null;
+
+        if ($hasPayment || in_array($certificateRequest->status, ['For Payment', 'Ready for Claim', 'Released'], true)) {
+            return $fee !== null && $fee <= 0 ? 'free' : 'paid';
+        }
+
+        return null;
+    }
+
+    public static function isNoDerogatory(?string $certificateType): bool
+    {
+        $type = mb_strtolower(trim((string) $certificateType));
+
+        return $type !== '' && str_contains($type, 'no derogatory');
     }
 
     /**
@@ -80,11 +125,13 @@ final class CertificateRequestWorkflow
      *
      * @return array<int, string>
      */
-    public static function allowedStatuses(string $currentStatus): array
+    public static function allowedStatuses(string $currentStatus, ?string $certificateType = null): array
     {
+        $transitions = self::isNoDerogatory($certificateType) ? self::NO_DEROGATORY_TRANSITIONS : self::TRANSITIONS;
+
         return array_values(array_unique([
             $currentStatus,
-            ...(self::TRANSITIONS[$currentStatus] ?? []),
+            ...($transitions[$currentStatus] ?? []),
         ]));
     }
 
@@ -98,18 +145,21 @@ final class CertificateRequestWorkflow
      *
      * @return array<int, string>
      */
-    public static function genericStatuses(string $currentStatus): array
+    public static function genericStatuses(string $currentStatus, ?string $certificateType = null): array
     {
-        $protected = ['For Payment', 'Ready for Claim', 'Released'];
+        $protected = ['For Payment', 'Ready for Claim', 'Released', 'Cancelled'];
 
         return array_values(array_filter(
-            self::allowedStatuses($currentStatus),
-            static fn (string $status) => $status === $currentStatus || ! in_array($status, $protected, true),
+            self::allowedStatuses($currentStatus, $certificateType),
+            static fn (string $status) => $status !== 'Cancelled'
+                && ($status === $currentStatus || ! in_array($status, $protected, true)),
         ));
     }
 
     /**
      * Validate and persist a status update.
+     *
+     * @param  array{actor_id?:int|null,actor_role?:string|null,action?:string,source?:string|null,remarks?:string|null,resident_message?:string|null,changed_at?:Carbon|\DateTimeInterface|string|null,force_history?:bool}  $context
      *
      * @throws ValidationException when the transition is not allowed.
      */
@@ -117,40 +167,192 @@ final class CertificateRequestWorkflow
         CertificateRequest $certificateRequest,
         string $status,
         ?string $adminNote,
+        array $context = [],
     ): bool {
-        $currentStatus = $certificateRequest->status;
+        return (bool) DB::transaction(function () use ($certificateRequest, $status, $adminNote, $context): bool {
+            $locked = CertificateRequest::query()
+                ->whereKey($certificateRequest->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        if ($status !== $currentStatus) {
-            if (in_array($currentStatus, self::TERMINAL_STATUSES, true)) {
-                throw ValidationException::withMessages([
-                    'status' => "A {$currentStatus} request is final and cannot change status.",
-                ]);
+            self::recordInitial($locked, [
+                'actor_id' => null,
+                'actor_role' => null,
+                'action' => 'created',
+                'source' => 'system',
+                'changed_at' => $locked->submitted_at ?? $locked->created_at ?? now(),
+            ], false);
+
+            $currentStatus = $locked->status;
+            $certType = $certificateRequest->certificate?->name ?? $locked->certificate?->name;
+            $transitions = self::isNoDerogatory($certType) ? self::NO_DEROGATORY_TRANSITIONS : self::TRANSITIONS;
+
+            if ($status !== $currentStatus) {
+                if (in_array($currentStatus, self::TERMINAL_STATUSES, true)) {
+                    throw ValidationException::withMessages([
+                        'status' => "A {$currentStatus} request is final and cannot change status.",
+                    ]);
+                }
+
+                if (! in_array($status, $transitions[$currentStatus] ?? [], true)) {
+                    throw ValidationException::withMessages([
+                        'status' => "A request cannot move from \"{$currentStatus}\" to \"{$status}\".",
+                    ]);
+                }
             }
 
-            if (! in_array($status, self::TRANSITIONS[$currentStatus] ?? [], true)) {
-                throw ValidationException::withMessages([
-                    'status' => "A request cannot move from \"{$currentStatus}\" to \"{$status}\".",
-                ]);
+            $attributes = [
+                'status' => $status,
+                'admin_note' => $adminNote,
+            ];
+
+            if ($status !== 'Pending' && $locked->reviewed_at === null) {
+                $attributes['reviewed_at'] = now();
             }
+
+            $timestampColumn = self::STATUS_TIMESTAMPS[$status] ?? null;
+
+            if ($timestampColumn !== null && $locked->{$timestampColumn} === null) {
+                $attributes[$timestampColumn] = now();
+            }
+
+            $locked->update($attributes);
+            $changed = $locked->wasChanged('status');
+
+            if ($changed) {
+                self::recordHistory($locked, $currentStatus, $status, $context, true);
+            }
+
+            $certificateRequest->setRawAttributes($locked->getAttributes(), true);
+            $certificateRequest->exists = $locked->exists;
+            $certificateRequest->syncOriginal();
+
+            return $changed;
+        });
+    }
+
+    /**
+     * @param  array<string, mixed>  $context
+     */
+    public static function recordInitial(CertificateRequest $certificateRequest, array $context = [], bool $lock = true): void
+    {
+        $callback = function () use ($certificateRequest, $context, $lock): void {
+            $locked = $lock
+                ? CertificateRequest::query()->whereKey($certificateRequest->getKey())->lockForUpdate()->firstOrFail()
+                : $certificateRequest;
+
+            $exists = CertificateRequestStatusHistory::query()
+                ->where('certificate_request_id', $locked->id)
+                ->lockForUpdate()
+                ->exists();
+
+            if ($exists) {
+                return;
+            }
+
+            self::recordHistory($locked, null, $locked->status, $context + [
+                'action' => $context['action'] ?? 'created',
+                'source' => $context['source'] ?? 'system',
+                'resident_message' => $context['resident_message'] ?? self::residentMessage($locked->status, 'created'),
+                'changed_at' => $context['changed_at'] ?? $locked->submitted_at ?? $locked->created_at ?? now(),
+            ], true);
+
+            if ($lock) {
+                $certificateRequest->setRawAttributes($locked->getAttributes(), true);
+                $certificateRequest->exists = $locked->exists;
+                $certificateRequest->syncOriginal();
+            }
+        };
+
+        if ($lock) {
+            DB::transaction($callback);
+
+            return;
         }
 
-        $attributes = [
-            'status' => $status,
-            'admin_note' => $adminNote,
-        ];
+        $callback();
+    }
 
-        if ($status !== 'Pending' && $certificateRequest->reviewed_at === null) {
-            $attributes['reviewed_at'] = now();
+    /**
+     * @param  array<string, mixed>  $context
+     */
+    private static function recordHistory(
+        CertificateRequest $certificateRequest,
+        ?string $previousStatus,
+        string $newStatus,
+        array $context,
+        bool $statusChanged,
+    ): void {
+        $action = (string) ($context['action'] ?? ($statusChanged ? 'status_changed' : 'note_updated'));
+        $changedAt = $context['changed_at'] ?? now();
+
+        $last = CertificateRequestStatusHistory::query()
+            ->where('certificate_request_id', $certificateRequest->id)
+            ->latest('changed_at')
+            ->latest('id')
+            ->first();
+
+        $remarks = $context['remarks'] ?? null;
+        $idempotencyKey = $context['idempotency_key'] ?? null;
+        if ($idempotencyKey !== null && $last
+            && $last->previous_status === $previousStatus
+            && $last->new_status === $newStatus
+            && $last->action === $action
+            && $last->remarks === $remarks) {
+            return;
         }
 
-        $timestampColumn = self::STATUS_TIMESTAMPS[$status] ?? null;
+        // Do not suppress legitimate repeated transitions. Only explicit retry/idempotency
+        // callers may dedupe an identical latest row. Normal status transitions are append-only.
 
-        if ($timestampColumn !== null && $certificateRequest->{$timestampColumn} === null) {
-            $attributes[$timestampColumn] = now();
-        }
+        $actor = Auth::user();
 
-        $certificateRequest->update($attributes);
+        CertificateRequestStatusHistory::create([
+            'certificate_request_id' => $certificateRequest->id,
+            'barangay_id' => $certificateRequest->barangay_id,
+            'actor_id' => array_key_exists('actor_id', $context) ? $context['actor_id'] : $actor?->id,
+            'actor_role' => $context['actor_role'] ?? $actor?->role?->name ?? null,
+            'previous_status' => $previousStatus,
+            'new_status' => $newStatus,
+            'action' => $action,
+            'source' => $context['source'] ?? self::defaultSource($action),
+            'remarks' => $remarks,
+            'resident_message' => $context['resident_message'] ?? self::residentMessage($newStatus, $action),
+            'changed_at' => $changedAt,
+        ]);
+    }
 
-        return $certificateRequest->wasChanged('status');
+    public static function residentMessage(string $status, string $action = 'status_changed'): string
+    {
+        return match ($action) {
+            'created' => 'Your certificate request was submitted.',
+            'fee_assessed' => 'Your certificate fee has been assessed.',
+            'fee_changed' => 'Your certificate fee has been reassessed.',
+            'fee_waived' => 'Your certificate fee has been waived.',
+            'sent_for_payment' => 'Your certificate is ready for payment.',
+            'payment_confirmed' => 'Payment was confirmed. Your certificate is being processed.',
+            'resident_cancelled' => 'Your certificate request was cancelled.',
+            'released' => 'Your certificate has been released.',
+            default => match ($status) {
+                'Pending' => 'Your certificate request is pending review.',
+                'For Payment' => 'Your certificate is ready for payment.',
+                'Processing' => 'Your certificate request is being processed.',
+                'Ready for Claim' => 'Your certificate is ready for claim.',
+                'Released' => 'Your certificate has been released.',
+                'Rejected' => 'Your certificate request was rejected.',
+                'Cancelled' => 'Your certificate request was cancelled.',
+                default => 'Your certificate request status was updated.',
+            },
+        };
+    }
+
+    private static function defaultSource(string $action): string
+    {
+        return match ($action) {
+            'created' => 'resident',
+            'payment_confirmed', 'released', 'fee_assessed', 'fee_changed', 'fee_waived', 'sent_for_payment', 'status_changed' => 'staff',
+            'resident_cancelled' => 'resident',
+            default => 'system',
+        };
     }
 }

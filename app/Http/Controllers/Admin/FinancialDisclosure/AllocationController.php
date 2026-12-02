@@ -4,7 +4,9 @@ namespace App\Http\Controllers\Admin\FinancialDisclosure;
 
 use App\Http\Controllers\Controller;
 use App\Models\Allocation;
+use App\Models\AnnualBudgetAmendment;
 use App\Support\AllocationBalance;
+use App\Support\FinancialBudgetService;
 use App\Support\FinancialDisclosureAudit;
 use App\Support\FinancialDisclosureFilters;
 use App\Support\FinancialDisclosureScope;
@@ -13,11 +15,14 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
 
 class AllocationController extends Controller
 {
+    public function __construct(private readonly FinancialBudgetService $service) {}
+
     public function index(Request $request): Response
     {
         $barangayId = FinancialDisclosureScope::barangayId($request->user());
@@ -30,10 +35,12 @@ class AllocationController extends Controller
         );
         $fundType = FinancialDisclosureFilters::string($request->query('fund_type'));
         $source = FinancialDisclosureFilters::string($request->query('source'));
+        $fundSourceId = FinancialDisclosureFilters::string($request->query('fund_source_id'));
         $status = FinancialDisclosureFilters::string($request->query('status'));
+        $tab = FinancialDisclosureFilters::string($request->query('tab'));
 
-        $query = AllocationBalance::addTotalsToQuery(FinancialDisclosureScope::allocations($barangayId))
-            ->with('createdBy:id,name');
+        $query = AllocationBalance::addTotalsToQuery(FinancialDisclosureScope::allocations($barangayId)
+            ->with(['createdBy:id,name', 'fundSource:id,code,label']));
 
         FinancialDisclosureFilters::applySearch($query, $search, [
             'name',
@@ -58,6 +65,10 @@ class AllocationController extends Controller
             $query->where('source', $source);
         }
 
+        if ($fundSourceId !== '') {
+            $query->where('fund_source_id', $fundSourceId);
+        }
+
         if ($status !== '') {
             $query->where('status', $status);
         }
@@ -77,33 +88,75 @@ class AllocationController extends Controller
             ->through(fn (Allocation $allocation) => $this->transformAllocation($allocation));
 
         $scopeQuery = FinancialDisclosureScope::allocations($barangayId);
-        $latestYear = (int) (clone $scopeQuery)->max('fiscal_year');
-        $reportYear = $fiscalYear ?? ($latestYear > 0 ? $latestYear : null);
-        $yearQuery = clone $scopeQuery;
+        $fiscalYears = FinancialDisclosureScope::allocations($barangayId)
+            ->distinct()
+            ->pluck('fiscal_year')
+            ->merge(FinancialDisclosureScope::annualBudgets($barangayId)->pluck('fiscal_year'))
+            ->map(fn ($year) => (int) $year)
+            ->unique()
+            ->sortDesc()
+            ->values()
+            ->all();
+        $latestYear = (int) ($fiscalYears[0] ?? 0);
+        $reportYear = $fiscalYear ?? ($latestYear > 0 ? $latestYear : (int) now()->year);
 
-        if ($reportYear !== null) {
-            $yearQuery->where('fiscal_year', $reportYear);
+        $summary = $this->service->summary($barangayId, $reportYear, $fiscalYears);
+
+        $fundSources = FinancialDisclosureScope::fundSources($barangayId)
+            ->orderByDesc('is_standard')
+            ->orderBy('label')
+            ->get(['id', 'code', 'label', 'is_standard', 'is_active']);
+
+        $activeTab = $tab !== '' ? $tab : 'allocation';
+        $annualBudgets = collect();
+        $annualAmendments = collect();
+        $allocationAmendments = [];
+        $mandatoryFundRules = [];
+
+        if (in_array($activeTab, ['allocation', 'annual_budget'], true)) {
+            $annualBudgets = FinancialDisclosureScope::annualBudgets($barangayId)
+                ->with(['fundingSources.fundSource:id,code,label,is_standard', 'amendments.fundSource:id,code,label', 'approvedBy:id,name'])
+                ->orderByDesc('fiscal_year')
+                ->get();
         }
 
-        $yearAllocations = AllocationBalance::addTotalsToQuery(clone $yearQuery)->get();
-        $approvedTotal = round((float) $yearAllocations->sum('amount_approved'), 2);
-        $amendmentTotal = round((float) $yearAllocations->sum(
-            fn (Allocation $allocation) => (float) ($allocation->amendments_total_sum ?? 0),
-        ), 2);
+        if ($activeTab === 'annual_budget') {
+            $annualAmendments = AnnualBudgetAmendment::query()
+                ->whereHas('annualBudget', fn ($q) => $q->where('barangay_id', $barangayId))
+                ->with(['fundSource:id,code,label', 'annualBudget:id,fiscal_year', 'approvedBy:id,name', 'createdBy:id,name'])
+                ->orderByDesc('created_at')
+                ->get();
+        }
 
-        $summary = [
-            'fiscal_year' => $reportYear,
-            'total_approved' => $approvedTotal,
-            'total_amendments' => $amendmentTotal,
-            'adjusted_budget' => round($approvedTotal + $amendmentTotal, 2),
-            'record_count' => (int) (clone $yearQuery)->count(),
-            'sources' => collect(FinancialDisclosureStatus::FUND_SOURCES)
-                ->map(fn (string $fundSource) => [
-                    'source' => $fundSource,
-                    'total' => round((float) (clone $yearQuery)->where('source', $fundSource)->sum('amount_approved'), 2),
+        if ($activeTab === 'amendments') {
+            $allocationAmendments = FinancialDisclosureScope::amendments($barangayId)
+                ->with(['allocation:id,name,fiscal_year,fund_source_id,mandatory_fund_code', 'fundSource:id,code,label', 'createdBy:id,name', 'approvedBy:id,name'])
+                ->orderByDesc('created_at')
+                ->get()
+                ->map(fn ($amendment) => [
+                    'id' => $amendment->id,
+                    'allocation_id' => $amendment->allocation_id,
+                    'allocation_name' => $amendment->allocation?->name,
+                    'fiscal_year' => $amendment->allocation?->fiscal_year,
+                    'fund_source_id' => $amendment->fund_source_id,
+                    'fund_source_label' => $amendment->fundSource?->label,
+                    'amount' => round((float) $amendment->amount, 2),
+                    'reference_no' => $amendment->reference_no,
+                    'reason' => $amendment->reason,
+                    'status' => $amendment->status,
+                    'effective_date' => $amendment->effective_date?->format('Y-m-d'),
+                    'requires_reconciliation' => (bool) $amendment->requires_reconciliation,
+                    'created_by' => $amendment->createdBy?->name,
+                    'approved_by' => $amendment->approvedBy?->name,
+                    'created_at' => $amendment->created_at?->format('Y-m-d H:i:s'),
                 ])
-                ->all(),
-        ];
+                ->values()
+                ->all();
+        }
+
+        if ($activeTab !== 'amendments') {
+            $mandatoryFundRules = $this->service->activeRules($reportYear)->values()->all();
+        }
 
         $filterOptions = [
             'categories' => FinancialDisclosureStatus::ALLOCATION_CATEGORIES,
@@ -113,6 +166,8 @@ class AllocationController extends Controller
                 FinancialDisclosureStatus::ALLOCATION_STATUSES,
                 (clone $scopeQuery)->distinct()->orderBy('status')->pluck('status')->filter()->values()->all(),
             ))),
+            'fund_sources' => $fundSources->map(fn ($s) => ['id' => $s->id, 'code' => $s->code, 'label' => $s->label, 'is_standard' => (bool) $s->is_standard])->values()->all(),
+            'mandatory_fund_rules' => collect($mandatoryFundRules)->map(fn ($r) => ['code' => $r->code, 'label' => $r->label])->values()->all(),
         ];
 
         return Inertia::render('Admin/FinancialDisclosure/Allocation', [
@@ -125,25 +180,19 @@ class AllocationController extends Controller
                 'category' => $category ?? '',
                 'fund_type' => $fundType,
                 'source' => $source,
+                'fund_source_id' => $fundSourceId,
                 'status' => $status,
                 'sort' => $sort,
+                'tab' => $tab,
             ],
+            'tabs' => ['allocation', 'annual_budget', 'mandatory_funds', 'amendments'],
+            'tab' => $activeTab,
+            'annualBudgets' => $annualBudgets,
+            'annualAmendments' => $annualAmendments,
+            'allocationAmendments' => $allocationAmendments,
+            'mandatoryFundRules' => $mandatoryFundRules,
             'categories' => FinancialDisclosureStatus::ALLOCATION_CATEGORIES,
             'fundSources' => FinancialDisclosureStatus::FUND_SOURCES,
-            'mandatoryFunds' => collect(FinancialDisclosureStatus::MANDATORY_FUND_ALIASES)
-                ->map(fn (array $aliases, string $label) => [
-                    'label' => $label,
-                    'total' => round((float) $yearAllocations
-                        ->filter(fn (Allocation $allocation) => in_array(
-                            strtolower(trim((string) $allocation->fund_type)),
-                            $aliases,
-                            true,
-                        ))
-                        ->sum(fn (Allocation $allocation) => (float) $allocation->amount_approved
-                            + (float) ($allocation->amendments_total_sum ?? 0)), 2),
-                ])
-                ->values()
-                ->all(),
         ]);
     }
 
@@ -153,7 +202,7 @@ class AllocationController extends Controller
         $record = FinancialDisclosureScope::allocation($barangayId, $allocation);
 
         $amendments = $record->budgetAmendments()
-            ->with('createdBy:id,name')
+            ->with('createdBy:id,name', 'approvedBy:id,name', 'fundSource:id,code,label')
             ->orderByDesc('created_at')
             ->get()
             ->map(fn ($amendment) => [
@@ -162,7 +211,13 @@ class AllocationController extends Controller
                 'amount' => round((float) $amendment->amount, 2),
                 'reference_no' => $amendment->reference_no,
                 'reason' => $amendment->reason,
+                'status' => $amendment->status,
+                'effective_date' => $amendment->effective_date?->format('Y-m-d'),
+                'requires_reconciliation' => (bool) $amendment->requires_reconciliation,
+                'fund_source_id' => $amendment->fund_source_id,
+                'fund_source_label' => $amendment->fundSource?->label,
                 'created_by' => $amendment->createdBy?->name ?? 'Unknown',
+                'approved_by' => $amendment->approvedBy?->name,
             ])
             ->all();
 
@@ -179,7 +234,7 @@ class AllocationController extends Controller
             ->all();
 
         return response()->json([
-            'allocation' => $this->transformAllocation($record),
+            'allocation' => $this->transformAllocation($record->loadMissing('fundSource:id,code,label')),
             'balance' => AllocationBalance::totals($record),
             'amendments' => $amendments,
             'disbursements' => $disbursements,
@@ -193,6 +248,14 @@ class AllocationController extends Controller
 
         $validated = $request->validate($this->rules(true));
         $validated['created_by'] = $actorId;
+        $validated['is_assistance'] = (bool) ($validated['is_assistance'] ?? false);
+        $validated['attributed_amount'] = round((float) ($validated['attributed_amount'] ?? 0), 2);
+
+        if (! empty($validated['annual_budget_id'])) {
+            $annualBudget = FinancialDisclosureScope::annualBudget($barangayId, $validated['annual_budget_id']);
+            $fundingSources = $this->service->summary($barangayId, (int) $annualBudget->fiscal_year)['funding_sources'] ?? [];
+            $this->service->assertCanAllocate($annualBudget, $fundingSources, (float) $validated['amount_approved'], $validated['fund_source_id'] ?? null);
+        }
 
         $allocation = Allocation::create($validated);
 
@@ -217,7 +280,11 @@ class AllocationController extends Controller
         $record = FinancialDisclosureScope::allocation($barangayId, $allocation);
 
         $previousStatus = $record->status;
-        $record->update($request->validate($this->rules(false)));
+        $validated = $request->validate($this->rules(false));
+        unset($validated['amount_approved']);
+        $validated['is_assistance'] = (bool) ($validated['is_assistance'] ?? $record->is_assistance ?? false);
+        $validated['attributed_amount'] = round((float) ($validated['attributed_amount'] ?? $record->attributed_amount ?? 0), 2);
+        $record->update($validated);
 
         FinancialDisclosureAudit::record(
             $request,
@@ -244,10 +311,27 @@ class AllocationController extends Controller
             'amount' => ['required', 'numeric', 'decimal:0,2', 'not_in:0'],
             'reference_no' => ['nullable', 'string', 'max:255'],
             'reason' => ['required', 'string', 'max:1000'],
+            'effective_date' => ['nullable', 'date'],
+            'fund_source_id' => ['nullable', 'string', 'max:36'],
         ]);
         $validated['created_by'] = $actorId;
+        $validated['fund_source_id'] = $validated['fund_source_id'] ?? $record->fund_source_id;
+        $hasNewFields = filled($validated['effective_date'] ?? null);
+        $validated['status'] = $hasNewFields ? 'Approved' : null;
+        $validated['approved_by'] = $hasNewFields ? $actorId : null;
+        $validated['effective_date'] = $validated['effective_date'] ?? null;
 
         $amendment = AllocationBalance::withLock($record, null, function (Allocation $lockedAllocation) use ($validated) {
+            $amount = round((float) $validated['amount'], 2);
+            $totals = AllocationBalance::totals($lockedAllocation);
+            $available = (float) $totals['available'];
+            $usedPlusReserved = (float) $totals['used'] + (float) $totals['reserved'];
+            if ($amount < 0 && ($available + $amount) < $usedPlusReserved - 0.005) {
+                throw ValidationException::withMessages([
+                    'amount' => 'Reduction would make allocation balance below used and reserved amounts.',
+                ]);
+            }
+
             return $lockedAllocation->budgetAmendments()->create([
                 ...$validated,
                 'allocation_id' => $lockedAllocation->id,
@@ -262,7 +346,7 @@ class AllocationController extends Controller
             'budget_amendment',
             $amendment->reference_no ?? $record->name,
             entityUuid: $amendment->id,
-            newStatus: 'recorded',
+            newStatus: $amendment->status,
         );
 
         return back()->with('success', 'Budget amendment recorded successfully.');
@@ -272,12 +356,17 @@ class AllocationController extends Controller
     {
         $rules = [
             'fiscal_year' => ['required', 'integer', 'min:2000', 'max:2100'],
+            'annual_budget_id' => ['nullable', 'string', 'max:36'],
+            'fund_source_id' => ['nullable', 'string', 'max:36'],
             'name' => ['required', 'string', 'max:255'],
             'fund_type' => ['required', 'string', 'max:100'],
+            'mandatory_fund_code' => ['nullable', 'string', 'max:64'],
             'category' => ['required', Rule::in(FinancialDisclosureStatus::ALLOCATION_CATEGORIES)],
             'source' => ['required', 'string', 'max:100'],
             'reference_no' => ['nullable', 'string', 'max:255'],
             'status' => ['required', Rule::in(FinancialDisclosureStatus::ALLOCATION_STATUSES)],
+            'is_assistance' => ['nullable', 'boolean'],
+            'attributed_amount' => ['nullable', 'numeric', 'decimal:0,2', 'min:0'],
         ];
 
         if ($creating) {
@@ -293,6 +382,11 @@ class AllocationController extends Controller
         $amendments = round((float) ($allocation->amendments_total_sum ?? $allocation->budgetAmendments()->sum('amount')), 2);
         $used = round((float) ($allocation->used_total_sum ?? $allocation->disbursements()
             ->where('status', AllocationBalance::RELEASED_STATUS)
+            ->whereNull('reversed_at')
+            ->sum('amount')), 2);
+        $reserved = round((float) ($allocation->reserved_total_sum ?? $allocation->disbursements()
+            ->where('status', AllocationBalance::APPROVED_STATUS)
+            ->whereNull('reversed_at')
             ->sum('amount')), 2);
         $available = round($approved + $amendments, 2);
         $remaining = round($available - $used, 2);
@@ -308,12 +402,21 @@ class AllocationController extends Controller
             'category' => $allocation->category,
             'source' => $allocation->source,
             'amount_approved' => $approved,
+            'amendments_total' => $amendments,
             'reference_no' => $allocation->reference_no,
             'status' => $allocation->status,
             'created_by' => $allocation->createdBy?->name ?? 'Unknown',
             'amount_used' => $used,
             'remaining_balance' => $remaining,
             'percentage_used' => $percentageUsed,
+            'reserved_balance' => $reserved,
+            'available_for_disbursement' => round($available - $used - $reserved, 2),
+            'annual_budget_id' => $allocation->annual_budget_id,
+            'fund_source_id' => $allocation->fund_source_id,
+            'fund_source_label' => $allocation->fundSource?->label,
+            'mandatory_fund_code' => $allocation->mandatory_fund_code,
+            'is_assistance' => (bool) ($allocation->is_assistance ?? false),
+            'attributed_amount' => round((float) ($allocation->attributed_amount ?? 0), 2),
         ];
     }
 }

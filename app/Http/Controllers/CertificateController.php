@@ -5,12 +5,14 @@ namespace App\Http\Controllers;
 use App\Models\Certificate;
 use App\Models\CertificateIssuance;
 use App\Models\CertificateRequest;
+use App\Models\Collection as CollectionModel;
 use App\Models\OrgChartPosition;
 use App\Models\Resident;
 use App\Support\AuditLogger;
 use App\Support\CertificateControlNumbers;
 use App\Support\CertificateOfficialDocument;
 use App\Support\CertificateOfficials;
+use App\Support\CertificatePaymentLedger;
 use App\Support\CertificatePlaceholders;
 use App\Support\CertificateRequestDetails;
 use App\Support\CertificateRequestWorkflow;
@@ -19,6 +21,7 @@ use App\Support\CertificateTenantAccess;
 use App\Support\DelayedPsaCertificate;
 use App\Support\DynamicDocumentEngine;
 use App\Support\MarriageCohabitationCertificate;
+use App\Support\RecordVerificationService;
 use App\Support\ResidencyCertificate;
 use App\Support\StagedDocument;
 use Closure;
@@ -52,12 +55,14 @@ class CertificateController extends Controller
     public function sicsicanCertificationArtwork(Request $request)
     {
         abort_unless(CertificateTenantAccess::allows($request->user()->barangay_id, 'Barangay Certification'), 403);
+
         return response()->file(resource_path('certificates/sicsican/barangay-certification.jpg'), ['Cache-Control' => 'private, no-store']);
     }
 
     public function sicsicanIndigencyArtwork(Request $request)
     {
         abort_unless(CertificateTenantAccess::allows($request->user()->barangay_id, 'Sicsican Indigency'), 403);
+
         return response()->file(resource_path('certificates/sicsican/indigency.jpg'), ['Cache-Control' => 'private, no-store']);
     }
 
@@ -70,6 +75,7 @@ class CertificateController extends Controller
         ]);
         $path = resource_path('certificates/sicsican/'.$data['variant'].'/'.$data['asset']);
         abort_unless(is_file($path), 404);
+
         return response()->file($path, ['Cache-Control' => 'private, no-store']);
     }
 
@@ -92,6 +98,8 @@ class CertificateController extends Controller
 
     public function preview(Request $request)
     {
+        $request->merge(['preview' => true]);
+
         return $this->renderCertificate($request, true);
     }
 
@@ -111,13 +119,35 @@ class CertificateController extends Controller
 
         abort_unless(CertificateTenantAccess::allows($request->user()->barangay_id, $submittedType), 403);
         $pdfOutput = $request->input('output_format') === 'pdf';
+        $preview = $request->boolean('preview');
+        if ($submittedType === 'Certificate of No Derogatory Record') {
+            if (! config('record_verification.enabled') || ! config('record_verification.certificate_type_enabled')) {
+                throw ValidationException::withMessages(['certificate_type' => 'Certificate of No Derogatory Record is not available until official policy configuration is completed.']);
+            }
+            if (config('record_verification.production_enforcement_enabled') && ! $preview) {
+                $residentId = (int) $request->input('resident_id');
+                $linkedId = (int) $request->input('certificate_request_id');
+                if (! $residentId && $linkedId) {
+                    $residentId = (int) (CertificateRequest::query()->where('barangay_id', $request->user()->barangay_id)->whereKey($linkedId)->value('resident_id') ?? 0);
+                }
+                if (! $residentId) {
+                    throw ValidationException::withMessages(['certificate_type' => 'Resident identity must be verified before issuing a no-derogatory certificate.']);
+                }
+                $rows = app(RecordVerificationService::class)->residentRows($request->user(), $residentId);
+                $hasAdverse = $rows->contains(fn ($r) => ($r['verification_status'] ?? null) === 'verified_derogatory_finding');
+                $hasPending = $rows->contains(fn ($r) => in_array($r['verification_status'] ?? '', ['for_review', 'under_verification'], true));
+                if ($hasAdverse || $hasPending) {
+                    throw ValidationException::withMessages(['certificate_type' => 'Record verification clearance is required before issuing this certificate.']);
+                }
+            }
+        }
         $rules = $this->rulesFor($submittedType);
         if ($pdfOutput) {
             $catalogTypes = Certificate::query()->where('barangay_id', $request->user()->barangay_id)
                 ->where('is_active', true)->get()->map(fn ($certificate) => CertificateRequestDetails::typeForCertificate($certificate))
                 ->filter()->values()->all();
             $rules['certificate_type'] = ['required', 'string', Rule::in(array_unique([...CertificateTemplates::types(), ...$catalogTypes]))];
-            $rules['rendered_pdf'] = ['required', 'string', 'max:6000000'];
+            $rules['rendered_pdf'] = ['required', 'file', 'mimetypes:application/pdf', 'max:8192'];
             $rules['control_no'] = ['required', 'string', 'regex:/^\d{4}-\d{2}-\d{4,}$/', 'max:100'];
         }
         if ($preview) {
@@ -134,14 +164,36 @@ class CertificateController extends Controller
             $rules['business_name'] = ['required', 'string', 'max:255'];
             $rules['business_address'] = ['required', 'string', 'max:255'];
         }
-        $validated = $request->validate($rules);
+        $validated = $request->validate($rules, [
+            'rendered_pdf.uploaded' => 'The reviewed certificate PDF could not be uploaded. Please retry. If this persists, increase PHP upload_max_filesize and post_max_size (at least 16M/20M).',
+            'rendered_pdf.max' => 'The reviewed certificate PDF is too large. Please retry; the preview will be optimized automatically.',
+        ]);
         $pdfBytes = null;
         if ($pdfOutput) {
-            $pdfBytes = base64_decode($validated['rendered_pdf'], true);
-            if ($pdfBytes === false || ! str_starts_with($pdfBytes, '%PDF-') || ! str_contains(substr($pdfBytes, -1024), '%%EOF')) {
+            $file = $request->file('rendered_pdf');
+            $pdfBytes = $file ? $file->get() : null;
+            if (! is_string($pdfBytes) || ! str_starts_with($pdfBytes, '%PDF-') || ! str_contains(substr($pdfBytes, -1024), '%%EOF')) {
                 throw ValidationException::withMessages(['rendered_pdf' => 'The reviewed certificate PDF is invalid. Please refresh the preview.']);
             }
             unset($validated['rendered_pdf']);
+
+            $fee = round((float) ($validated['fee'] ?? 0), 2);
+            $isWaived = $request->boolean('is_waived');
+            $orNumber = trim((string) ($validated['or_number'] ?? ''));
+            $amountPaid = $validated['amount_paid'] ?? null;
+            if ($fee > 0 && ! $isWaived) {
+                if ($orNumber === '') {
+                    throw ValidationException::withMessages(['or_number' => 'OR Number is required for paid certificate issuance.']);
+                }
+                if ($amountPaid === null || $amountPaid === '' || round((float) $amountPaid, 2) <= 0) {
+                    throw ValidationException::withMessages(['amount_paid' => 'Actual amount paid is required for paid certificate issuance.']);
+                }
+            }
+            if ($fee <= 0 || $isWaived) {
+                $validated['or_number'] = null;
+                $validated['receipt_date'] = null;
+                $validated['amount_paid'] = 0;
+            }
         }
 
         // Barangay and issuer are derived exclusively from the authenticated
@@ -317,11 +369,7 @@ class CertificateController extends Controller
 
             $resident = $requestResident;
 
-            if (! in_array($linkedRequest->status, ['Processing', 'Needs Action', 'Pending'], true)) {
-                throw ValidationException::withMessages([
-                    'certificate_request_id' => "This certificate request cannot be issued while in {$linkedRequest->status} status.",
-                ]);
-            }
+            $this->assertLinkedRequestIssuable($linkedRequest, false, $validated);
 
             $linkedType = CertificateRequestDetails::typeForCertificate(
                 $linkedRequest->certificate,
@@ -650,7 +698,7 @@ class CertificateController extends Controller
             $request->user()->id,
             'certificate_issuance',
             $issuance->id,
-            ['entity_reference' => $issuance->reference],
+            ['entity_reference' => $issuance->reference, 'action' => 'reprinted'],
             $request->ip(),
         );
 
@@ -830,6 +878,9 @@ class CertificateController extends Controller
             'purpose' => ['required', 'string', 'max:500'],
             'control_no' => ['required', 'string', 'regex:/^CTRL-\d{4}-\d{4}$/', 'max:100'],
             'fee' => ['required', 'numeric', 'min:0'],
+            'or_number' => ['nullable', 'string', 'max:100'],
+            'receipt_date' => ['nullable', 'date_format:Y-m-d'],
+            'amount_paid' => ['nullable', 'numeric', 'min:0'],
             'resident_id' => ['nullable', 'integer'],
             'certificate_request_id' => ['nullable', 'integer'],
             'acting_captain_id' => ['nullable', 'integer', 'min:1'],
@@ -1026,7 +1077,7 @@ class CertificateController extends Controller
 
         for ($attempt = 1; $attempt <= self::REFERENCE_ATTEMPTS; $attempt++) {
             try {
-                return DB::transaction(function () use ($attributes, $linkedRequest, $barangayId, $certType, $validated) {
+                return DB::transaction(function () use ($attributes, $linkedRequest, $barangayId, $certType, $validated, $userId) {
                     // Serialize the control-number check within the issuing
                     // barangay. The unique index is the final concurrency guard.
                     DB::table('barangays')
@@ -1049,10 +1100,38 @@ class CertificateController extends Controller
                             ]);
                         }
 
-                        if (! in_array($freshRequest->status, ['Processing', 'Needs Action', 'Pending'], true)) {
-                            throw ValidationException::withMessages([
-                                'certificate_request_id' => "This certificate request cannot be issued while in {$freshRequest->status} status.",
-                            ]);
+                        $this->assertLinkedRequestIssuable($freshRequest, true, $validated);
+                    }
+
+                    if ($freshRequest !== null && CertificateRequestWorkflow::isNoDerogatory($certType)) {
+                        if (! config('record_verification.enabled') || ! config('record_verification.certificate_type_enabled')) {
+                            throw ValidationException::withMessages(['certificate_type' => 'Certificate of No Derogatory Record is not available until official policy configuration is completed.']);
+                        }
+                        $meta = CertificateRequestDetails::meta($freshRequest->additional_details);
+                        $lupon = (bool) ($meta['lupon_record_check'] ?? false);
+                        $blotter = (bool) ($meta['physical_blotter_check'] ?? false);
+                        $clearance = (string) ($meta['clearance_status'] ?? 'pending');
+                        $rv = app(RecordVerificationService::class);
+                        $stale = $freshRequest->resident_id ? $rv->hasStaleSourcesForResident((int) $freshRequest->barangay_id, (int) $freshRequest->resident_id) : false;
+                        $rvRows = $freshRequest->resident_id ? $rv->rows(request()->user(), [])->where('resident_id', $freshRequest->resident_id) : collect();
+                        $hasAdverse = $rvRows->contains(fn ($r) => ($r['verification_status'] ?? '') === 'verified_derogatory_finding');
+                        $hasPending = $rvRows->contains(fn ($r) => in_array($r['verification_status'] ?? '', ['for_review', 'under_verification'], true));
+                        if ($stale || ! $lupon || ! $blotter || $clearance !== 'cleared' || $hasAdverse || $hasPending) {
+                            throw ValidationException::withMessages(['certificate_type' => 'No derogatory issuance blocked: checklist must be complete, clearance cleared, record verification sync current, and no adverse/pending findings.']);
+                        }
+                    }
+
+                    if ($freshRequest !== null && config('record_verification.enabled') && config('record_verification.production_enforcement_enabled')) {
+                        $enforcedType = CertificateRequestDetails::typeForCertificate($freshRequest->certificate);
+                        $enforcedResidentId = (int) ($freshRequest->resident_id ?? 0);
+                        if ($enforcedType === 'Barangay Clearance' && $enforcedResidentId > 0) {
+                            $hasVerifiedDerogatory = app(RecordVerificationService::class)
+                                ->reportQuery(request()->user(), ['resident_id' => $enforcedResidentId, 'report_type' => 'verified_derogatory'])
+                                ->where('verification_status', 'verified_derogatory_finding')
+                                ->exists();
+                            if ($hasVerifiedDerogatory) {
+                                throw ValidationException::withMessages(['certificate_type' => 'Barangay Clearance issuance is held because the resident has a currently applicable verified derogatory finding.']);
+                            }
                         }
                     }
 
@@ -1088,13 +1167,15 @@ class CertificateController extends Controller
                     ]);
 
                     if ($freshRequest !== null) {
-                        $fee = (float) $feeSnapshot;
-                        $nextStatus = $fee > 0 ? 'For Payment' : 'Ready for Claim';
-                        $note = $fee > 0
-                            ? 'Certificate generated. Payment required before claiming.'
-                            : 'Certificate generated and ready for claiming.';
+                        $note = 'Certificate generated and ready for claiming.';
 
-                        CertificateRequestWorkflow::apply($freshRequest, $nextStatus, $note);
+                        CertificateRequestWorkflow::apply($freshRequest, 'Ready for Claim', $note, [
+                            'actor_id' => $userId,
+                            'actor_role' => 'clerk',
+                            'action' => 'issuance_generated',
+                            'source' => 'staff',
+                            'remarks' => $note,
+                        ]);
                     }
 
                     return $issuance;
@@ -1124,6 +1205,155 @@ class CertificateController extends Controller
         }
 
         throw new InvalidArgumentException('Unable to generate a unique issuance reference.');
+    }
+
+    private function verifiedCollectionForRequest(CertificateRequest $certificateRequest, bool $lock = false): ?CollectionModel
+    {
+        $query = CollectionModel::query()
+            ->where('status', 'Verified')
+            ->whereNull('void_reason')
+            ->where(function ($collections) use ($certificateRequest) {
+                $collections->where('certificate_request_id', $certificateRequest->id);
+
+                if ($certificateRequest->collection_id !== null) {
+                    $collections->orWhere('id', $certificateRequest->collection_id);
+                }
+            });
+
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+
+        return $query->first();
+    }
+
+    private function assertLinkedRequestIssuable(
+        CertificateRequest $certificateRequest,
+        bool $lock,
+        array $input = [],
+    ): ?CollectionModel {
+        $collection = $this->verifiedCollectionForRequest($certificateRequest, $lock);
+        $state = CertificateRequestWorkflow::effectiveFeeAssessmentState($certificateRequest);
+        $fee = $certificateRequest->fee === null ? null : (float) $certificateRequest->fee;
+        $status = $certificateRequest->status;
+        $isNoDerogatory = CertificateRequestWorkflow::isNoDerogatory(
+            CertificateRequestDetails::typeForCertificate($certificateRequest->certificate),
+        );
+        $generatableStatuses = ['Pending', 'Processing', 'Ready for Claim'];
+
+        if (in_array($status, ['Cancelled', 'For Payment', 'Rejected', 'Released'], true)
+            || ! in_array($status, $generatableStatuses, true)) {
+            throw ValidationException::withMessages([
+                'certificate_request_id' => "This certificate request cannot be issued while in {$status} status.",
+            ]);
+        }
+
+        if ($state === 'free') {
+            if ($fee !== null && $fee > 0) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'The assessed fee does not match the free assessment state.',
+                ]);
+            }
+
+            if ($collection !== null && ! $collection->is_waived) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'A fee-waived request cannot be issued with a paid collection.',
+                ]);
+            }
+        } elseif ($state === 'paid') {
+            $paidStatuses = ['Processing', 'Ready for Claim'];
+
+            if ($fee === null || $fee <= 0 || ! in_array($status, $paidStatuses, true)) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'Paid certificate requests must have payment confirmed before issuance.',
+                ]);
+            }
+
+            $this->assertVerifiedCollectionMatchesFee($collection, $fee);
+        } else {
+            throw ValidationException::withMessages([
+                'certificate_request_id' => 'The certificate fee must be assessed before issuance.',
+            ]);
+        }
+
+        $this->assertPaymentInputMatchesCollection($input, $collection);
+
+        return $collection;
+    }
+
+    private function assertVerifiedCollectionMatchesFee(?CollectionModel $collection, float $fee): void
+    {
+        if ($collection !== null && $collection->is_waived) {
+            return;
+        }
+
+        $hasOr = $collection !== null
+            && $collection->or_number !== null
+            && CertificatePaymentLedger::normalizeOr((string) $collection->or_number) !== '';
+        $hasAmount = $collection !== null
+            && round((float) $collection->amount, 2) === round($fee, 2);
+
+        if (! $hasOr || ! $hasAmount) {
+            throw ValidationException::withMessages([
+                'certificate_request_id' => 'A verified collection with a matching OR number and amount is required before issuance.',
+            ]);
+        }
+    }
+
+    private function assertPaymentInputMatchesCollection(array $input, ?CollectionModel $collection): void
+    {
+        $orNumber = $input['or_number'] ?? null;
+        $amountPaid = $input['amount_paid'] ?? null;
+        $receiptDate = $input['receipt_date'] ?? null;
+        $hasPaymentInput = (is_string($orNumber) && trim($orNumber) !== '')
+            || ($amountPaid !== null && $amountPaid !== '' && round((float) $amountPaid, 2) > 0)
+            || (is_string($receiptDate) && trim($receiptDate) !== '');
+
+        if ($collection === null) {
+            if ($hasPaymentInput) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'Payment details cannot be supplied without a verified collection.',
+                ]);
+            }
+
+            return;
+        }
+
+        if ($collection->is_waived) {
+            if ((is_string($orNumber) && trim($orNumber) !== '')
+                || ($amountPaid !== null && $amountPaid !== '' && round((float) $amountPaid, 2) > 0)) {
+                throw ValidationException::withMessages([
+                    'certificate_request_id' => 'A waived payment cannot include an OR number or paid amount.',
+                ]);
+            }
+
+            return;
+        }
+
+        if (is_string($orNumber)
+            && trim($orNumber) !== ''
+            && CertificatePaymentLedger::normalizeOr($orNumber)
+                !== CertificatePaymentLedger::normalizeOr((string) $collection->or_number)) {
+            throw ValidationException::withMessages([
+                'or_number' => 'The OR number does not match the verified collection.',
+            ]);
+        }
+
+        if ($amountPaid !== null
+            && $amountPaid !== ''
+            && round((float) $amountPaid, 2) !== round((float) $collection->amount, 2)) {
+            throw ValidationException::withMessages([
+                'amount_paid' => 'The amount paid does not match the verified collection.',
+            ]);
+        }
+
+        if (is_string($receiptDate)
+            && $receiptDate !== ''
+            && $collection->collection_date?->format('Y-m-d') !== $receiptDate) {
+            throw ValidationException::withMessages([
+                'receipt_date' => 'The receipt date does not match the verified collection.',
+            ]);
+        }
     }
 
     private function catalogFeeFor(int $barangayId, string $certType): int|float|string|null
