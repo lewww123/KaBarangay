@@ -68,7 +68,7 @@ class AdminResidentRegistrationTest extends TestCase
         $admin = $this->createStaff($this->barangay, 'admin');
 
         $this->actingAs($admin)
-            ->get('/admin/residents')
+            ->get('/admin/residents?tab=pending')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->component('Admin/Residents')
@@ -86,7 +86,7 @@ class AdminResidentRegistrationTest extends TestCase
         // Exercise production caching: testing normally bypasses aggregates.
         $this->app['env'] = 'production';
         try {
-            $this->actingAs($admin)->get('/admin/residents')->assertOk()
+            $this->actingAs($admin)->get('/admin/residents?tab=pending')->assertOk()
                 ->assertInertia(fn ($page) => $page->where('pendingRegistrations.total', 0));
 
             $application = $this->createPendingRegistration($this->barangay, $this->purok);
@@ -94,7 +94,7 @@ class AdminResidentRegistrationTest extends TestCase
                 'mobile' => '09980000002',
             ]);
 
-            $this->get('/admin/residents')->assertOk()
+            $this->get('/admin/residents?tab=pending')->assertOk()
                 ->assertInertia(fn ($page) => $page
                     ->where('pendingRegistrations.total', 1)
                     ->has('pendingRegistrations.data', 1)
@@ -153,16 +153,23 @@ class AdminResidentRegistrationTest extends TestCase
         $admin = $this->createStaff($this->barangay, 'admin');
 
         $this->actingAs($admin)
-            ->get('/admin/residents')
+            ->get('/admin/residents?tab=all')
             ->assertOk()
             ->assertInertia(fn ($page) => $page
                 ->component('Admin/Residents')
-                ->where('allResidents.total', 3)
+                ->where('allResidents.total', 4)
                 ->where('allResidents.data.0.reference', $adminLinked->resident_number)
-                ->where('allResidents.data.1.reference', $verifiedRegistration->resident_number)
-                ->where('addedByAdmin.total', 2)
-                ->where('addedByAdmin.data.0.id', $adminLinked->id)
-                ->where('addedByAdmin.data.1.id', $adminUnlinked->id));
+                ->where('allResidents.data.1.reference', $verifiedRegistration->resident_number));
+
+        $this->get('/admin/residents', [
+            'X-Inertia' => 'true',
+            'X-Inertia-Version' => \Inertia\Inertia::getVersion(),
+            'X-Inertia-Partial-Component' => 'Admin/Residents',
+            'X-Inertia-Partial-Data' => 'addedByAdmin',
+        ])->assertOk()
+            ->assertJsonPath('props.addedByAdmin.total', 2)
+            ->assertJsonPath('props.addedByAdmin.data.0.id', $adminLinked->id)
+            ->assertJsonPath('props.addedByAdmin.data.1.id', $adminUnlinked->id);
     }
 
     public function test_index_requires_admin_role(): void
